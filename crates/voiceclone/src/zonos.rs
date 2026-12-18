@@ -190,26 +190,52 @@ impl Server {
         Ok(resample(&mono, spec.sample_rate, crate::audio::SR))
     }
 
-    /// Genere `text`, jusqu'a `cfg.passes` candidats ; `check` renvoie ce que Whisper entend (None : verification impossible).
-    /// Retourne l'audio 24 kHz retenu et le nombre d'essais.
-    pub fn synth(&self, cfg: &Config, text: &str, lang: &str, speaker: &str, seed: i64, check: &dyn Fn(&[f32]) -> Option<String>) -> R<(Vec<f32>, u32, f64)> {
-        let mut best: Option<(f64, Vec<f32>)> = None;
-        let mut tries = 0;
-        for i in 0..cfg.passes.max(1) {
-            let pcm = self.once(cfg, text, lang, speaker, seed + i as i64)?;
-            tries += 1;
-            let score = if cfg.passes > 1 && pcm.len() > crate::audio::SR as usize / 4 { check(&pcm).map(|h| wer(text, &h)) } else { Some(0.0) };
-            let Some(score) = score else { return Ok((pcm, tries, f64::NAN)) }; // pas de Whisper : on garde le premier
-            if best.as_ref().map_or(true, |(b, _)| score < *b) {
-                best = Some((score, pcm));
+    /// Genere chaque `(texte, langue, voix)`, jusqu'a `cfg.passes` candidats chacun ; voir `best_of`.
+    pub fn synth_many(&self, cfg: &Config, jobs: &[(&str, &str, &str)], seed: i64, check: Check) -> R<Vec<(Vec<f32>, f64)>> {
+        let texts: Vec<(&str, &str)> = jobs.iter().map(|j| (j.0, j.1)).collect();
+        best_of(&texts, cfg.passes, seed, &|j, s| self.once(cfg, jobs[j].0, jobs[j].1, jobs[j].2, s), check)
+    }
+}
+
+/// Ce que Whisper entend (texte, langue) ; `None` : verification impossible.
+pub type Check<'a> = &'a (dyn Fn(&[f32], &str) -> Option<String> + Sync);
+
+/// Une « tournee » genere un candidat pour chaque texte encore imparfait, et Whisper relit chacun pendant que le suivant
+/// se genere (carte graphique et processeur travaillent ensemble). On s'arrete des qu'un texte a zero erreur ; sinon on
+/// garde le candidat qui en a le moins. Retourne l'audio 24 kHz et le taux d'erreur de mots (NaN : non verifie).
+fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i64) -> R<Vec<f32>>, check: Check) -> R<Vec<(Vec<f32>, f64)>> {
+    let mut best: Vec<Option<(f64, Vec<f32>)>> = jobs.iter().map(|_| None).collect();
+    for round in 0..passes.max(1) {
+        let pending: Vec<usize> = (0..jobs.len()).filter(|&j| best[j].as_ref().map_or(true, |b| b.0 > 0.0)).collect();
+        if pending.is_empty() {
+            break;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<f32>)>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, Vec<f32>, f64)>();
+        let produced: R<()> = std::thread::scope(move |s| {
+            s.spawn(move || {
+                for (j, pcm) in rx {
+                    let score = if passes > 1 && pcm.len() > crate::audio::SR as usize / 4 { check(&pcm, jobs[j].1).map_or(f64::NAN, |h| wer(jobs[j].0, &h)) } else { 0.0 };
+                    if done_tx.send((j, pcm, score)).is_err() {
+                        break;
+                    }
+                }
+            });
+            for &j in &pending {
+                if tx.send((j, gen(j, seed + round as i64)?)).is_err() {
+                    break;
+                }
             }
-            if score <= 0.0 {
-                break;
+            Ok(())
+        });
+        for (j, pcm, score) in done_rx {
+            if best[j].as_ref().map_or(true, |b| score < b.0) {
+                best[j] = Some((score, pcm));
             }
         }
-        let (score, pcm) = best.ok_or("Zonos n'a produit aucun audio")?;
-        Ok((pcm, tries, score))
+        produced?;
     }
+    best.into_iter().map(|b| b.map(|(s, p)| (p, s)).ok_or_else(|| "Zonos n'a produit aucun audio".to_string())).collect()
 }
 
 #[cfg(test)]
@@ -229,6 +255,22 @@ mod tests {
         assert_eq!(wer("Bonjour à tous.", "bonjour a tous"), 1.0 / 3.0);
         assert_eq!(wer("un deux trois", "un deux trois"), 0.0);
         assert_eq!(wer("", "x"), 0.0);
+    }
+
+    #[test]
+    fn best_of_stops_at_zero_errors_and_keeps_the_best() {
+        // Graine 0 : mauvais ; graine 1 : parfait ; le troisieme candidat ne doit pas etre genere.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let gen = |_: usize, seed: i64| -> R<Vec<f32>> {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![seed as f32; 7000])
+        };
+        let check = |pcm: &[f32], _: &str| Some(if pcm[0] == 1.0 { "bonjour a tous" } else { "bonjour" }.to_string());
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &check).unwrap();
+        assert_eq!((r[0].0[0], r[0].1, calls.load(std::sync::atomic::Ordering::Relaxed)), (1.0, 0.0, 2));
+        // Une seule passe : pas de verification (score 0), un seul appel.
+        let r = best_of(&[("a", "fr"), ("b", "fr")], 1, 5, &gen, &check).unwrap();
+        assert_eq!((r.len(), r[1].1), (2, 0.0));
     }
 
     #[test]

@@ -388,6 +388,37 @@ impl App {
         Err(tr!("aucun périphérique n'a pu charger le modèle : {}", "no device could load the model: {}", notes.join(" · ")))
     }
 
+    /// Charge le modele choisi s'il ne l'est pas deja.
+    fn ensure_engine(&self, rt: &mut Runtime) -> R<()> {
+        let talker = self.talker();
+        if rt.engine.as_ref().map_or(true, |(f, _)| *f != talker) {
+            // Les voix extraites dependent du modele : on libere tout avant de charger le nouveau.
+            rt.voices.clear();
+            rt.engine = None;
+            rt.device = None;
+            let (loaded, name, why) = self.load_engine(&talker)?;
+            rt.engine = Some((talker, loaded));
+            rt.device = Some(name);
+            rt.note = why;
+        }
+        Ok(())
+    }
+
+    /// Prechauffe le moteur (modele en memoire video, ou serveur Zonos lance) pour que la prochaine generation ne l'attende pas.
+    /// Sans effet si une generation est en cours ou si le modele manque ; les erreurs sont ignorees (speak les dira).
+    pub fn preload(&self) {
+        if self.zonos_config().is_some() {
+            let mut zs = self.zonos.lock().unwrap_or_else(PoisonError::into_inner);
+            if zs.is_none() {
+                if let Some(home) = zonos::home() {
+                    *zs = zonos::Server::start(&home, &self.models_dir().join("zonos"), &self.dir.join("zonos-server.log")).ok();
+                }
+            }
+        } else if let Ok(mut rt) = self.try_rt() {
+            let _ = self.ensure_engine(&mut rt);
+        }
+    }
+
     /// Etat de la page Parametres : peripheriques detectes, meilleur choix, choix actuel, moteur en cours.
     pub fn gpu_status(&self) -> Value {
         let devs = engine::devices();
@@ -892,28 +923,22 @@ impl App {
                 let sig = format!("{}|{}|{}", vp.id, samples.iter().map(|s| s.id.to_string()).collect::<Vec<_>>().join(","), zcfg.reference);
                 ids.push(srv.speaker(&sig, &vp.name, wav.get_ref())?);
             }
-            for &k in &jobs {
-                let Step::Say(i, chunk, _) = &steps[k] else { continue };
-                let code = lang_code(lang.as_deref().unwrap_or(&cast[*i].0.language));
-                let check = |pcm: &[f32]| transcribe::transcribe(&self.dir, pcm, code).ok();
-                let (mut pcm, _, _) = srv.synth(zcfg, chunk, code, &ids[*i], seed, &check)?;
+            let say: Vec<(&str, &str, &str)> = jobs
+                .iter()
+                .filter_map(|&k| match &steps[k] {
+                    Step::Say(i, chunk, _) => Some((chunk.as_str(), lang_code(lang.as_deref().unwrap_or(&cast[*i].0.language)), ids[*i].as_str())),
+                    _ => None,
+                })
+                .collect();
+            let check = |pcm: &[f32], code: &str| transcribe::transcribe(&self.dir, pcm, code).ok();
+            for (&k, (mut pcm, _)) in jobs.iter().zip(srv.synth_many(zcfg, &say, seed, &check)?) {
                 audio::trim_silence(&mut pcm, 50);
                 *pieces[k].lock().unwrap() = Some(Ok(pcm));
             }
           } else {
             let mut rt = self.rt.lock().unwrap_or_else(PoisonError::into_inner);
-            let Runtime { engine, voices, device, note } = &mut *rt;
-            let talker = self.talker();
-            if engine.as_ref().map_or(true, |(f, _)| *f != talker) {
-                // Les voix extraites dependent du modele : on libere tout avant de charger le nouveau.
-                voices.clear();
-                *engine = None;
-                *device = None;
-                let (loaded, name, why) = self.load_engine(&talker)?;
-                *engine = Some((talker, loaded));
-                *device = Some(name);
-                *note = why;
-            }
+            self.ensure_engine(&mut rt)?;
+            let Runtime { engine, voices, .. } = &mut *rt;
             let engine = &engine.as_ref().unwrap().1;
             for (vp, samples) in &cast {
                 // Une transcription qui ne correspond pas a l'audio (enregistrement coupe, texte propose laisse en place)

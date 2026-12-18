@@ -526,6 +526,13 @@ fn set_gpu(app: Core<'_>, device: String, fa: String, clamp: String) -> R<()> {
     app.set_gpu(&device, &fa, &clamp)
 }
 
+/// Prechauffe le modele en arriere-plan (l'utilisateur commence a ecrire) ; rend la main tout de suite.
+#[tauri::command]
+fn preload(app: Core<'_>) {
+    let app = app.inner().clone();
+    std::thread::spawn(move || app.preload());
+}
+
 #[tauri::command]
 fn unload_model(app: Core<'_>) -> R<()> {
     app.unload()
@@ -568,7 +575,7 @@ fn main() {
             mcp_info, profiles, create_profile, delete_profile, samples, add_sample, set_sample_text,
             delete_sample, generations, delete_generation, speak, audio, reveal, waveform, set_enhanced, download,
             connection_info, open_audios_dir, mark_heard, voice_quality, write_estimate, writer_status, writer_install, writer_cancel_install, writer_remove, write_text, write_cancel, download_srt, export_stems, phoneticize, pronunciations, set_pronunciations, transcribe_status, transcribe_install, transcribe_cancel, transcribe_remove, transcribe_sample, voices_info, export_voice, export_all_voices, import_voices, open_voices_dir, delete_all_generations, get_lang, set_lang, app_version, check_update, install_update, update_log, open_release, open_official, components, install_component, cancel_component,
-            engine_settings, set_engine_settings, models, gpu, set_gpu, set_model, download_model, cancel_download, delete_model, unload_model, open_models_dir
+            engine_settings, set_engine_settings, models, gpu, set_gpu, set_model, download_model, cancel_download, delete_model, preload, unload_model, open_models_dir
         ])
         .run(tauri::generate_context!())
         .expect("lancement de VoiceClone");

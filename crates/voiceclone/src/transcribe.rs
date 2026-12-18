@@ -64,6 +64,7 @@ pub(crate) fn fetch(url: &str, sha: &str, dest: &Path, cancel: &AtomicBool, prog
 /// Installe le programme puis le modele. `progress(etape, fait, total)` : etape « cli » puis « model ».
 pub fn install(data_dir: &Path, cancel: &AtomicBool, progress: &dyn Fn(&str, u64, u64)) -> R<()> {
     let d = dir(data_dir);
+    stop_server();
     fs::create_dir_all(&d).map_err(e)?;
     if find_cli(&d.join("bin")).is_none() {
         let zip = d.join("whisper-bin-x64.zip");
@@ -86,6 +87,7 @@ pub fn install(data_dir: &Path, cancel: &AtomicBool, progress: &dyn Fn(&str, u64
 }
 
 pub fn remove(data_dir: &Path) -> R<()> {
+    stop_server();
     let d = dir(data_dir);
     if d.exists() {
         fs::remove_dir_all(&d).map_err(e)?;
@@ -159,13 +161,74 @@ pub fn transcribe(data_dir: &Path, pcm: &[f32], lang: &str) -> R<String> {
         }
         w.finalize().map_err(e)?;
     }
-    let result = run(&cli, &model, &wav, lang);
+    // Serveur residant d'abord (modele deja en memoire) ; whisper-cli en secours.
+    let result = server_run(&d, &wav, lang).or_else(|_| run(&cli, &model, &wav, lang));
     let _ = fs::remove_file(&wav);
     let text = clean_output(&result?);
     if text.is_empty() {
         return Err(tr!("aucune parole reconnue dans cet échantillon", "no speech recognised in this sample"));
     }
     Ok(text)
+}
+
+// ---- Serveur Whisper residant : lancer whisper-cli recharge le modele a chaque appel (environ 3 s pour 3 s de parole).
+// whisper-server le garde en memoire (environ 0,3 Go de RAM) jusqu'a la fermeture du programme ; `stop_server` le libere
+// avant une reinstallation ou une suppression de Whisper.
+const SERVER_PORT: u16 = 17998;
+static SERVER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+pub fn stop_server() {
+    if let Some(mut c) = SERVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Corps `multipart/form-data` : champs texte puis le fichier `file`.
+fn multipart(boundary: &str, fields: &[(&str, &str)], wav: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(wav.len() + 512);
+    for (k, v) in fields {
+        b.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").bytes());
+    }
+    b.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").bytes());
+    b.extend(wav);
+    b.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    b
+}
+
+fn server_run(d: &Path, wav: &Path, lang: &str) -> R<String> {
+    let url = format!("http://127.0.0.1:{SERVER_PORT}");
+    let mut g = SERVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.as_mut().map_or(true, |c| c.try_wait().map_or(true, |s| s.is_some())) {
+        let exe = find_file(&d.join("bin"), "whisper-server.exe").ok_or("whisper-server.exe manque")?;
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let mut cmd = Command::new(exe);
+        cmd.arg("-m").arg(d.join(MODEL_FILE)).args(["--host", "127.0.0.1", "--port", &SERVER_PORT.to_string(), "-t", &threads.to_string()]);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        let child = cmd.spawn().map_err(e)?;
+        crate::jobs::adopt(&child);
+        *g = Some(child);
+        let t0 = Instant::now();
+        // Pret des qu'il repond (meme par une erreur HTTP) ; s'il s'arrete ou tarde trop : repli sur whisper-cli.
+        while matches!(ureq::get(&url).timeout(Duration::from_secs(2)).call(), Err(ureq::Error::Transport(_))) {
+            if g.as_mut().map_or(true, |c| c.try_wait().map_or(true, |s| s.is_some())) || t0.elapsed() > Duration::from_secs(30) {
+                if let Some(mut c) = g.take() {
+                    let _ = c.kill();
+                }
+                return Err("whisper-server ne démarre pas".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let boundary = "----voiceclone-whisper";
+    let body = multipart(boundary, &[("language", lang), ("response_format", "text"), ("temperature", "0.0")], &fs::read(wav).map_err(e)?);
+    let r = ureq::AgentBuilder::new().timeout(TIMEOUT).build().post(&format!("{url}/inference")).set("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send_bytes(&body);
+    match r {
+        Ok(resp) => resp.into_string().map_err(e),
+        Err(x) => Err(x.to_string()),
+    }
 }
 
 fn run(cli: &Path, model: &Path, wav: &Path, lang: &str) -> R<String> {
@@ -215,6 +278,12 @@ mod tests {
         assert_eq!(clean_output(" Bonjour à tous.\n[BLANK_AUDIO]\n (musique) Salut  "), "Bonjour à tous. Salut");
         assert_eq!(clean_output("[BLANK_AUDIO]"), "");
         assert_eq!(clean_output("a ] b ) c"), "a ] b ) c"); // fermeture sans ouverture : conservee
+    }
+
+    #[test]
+    fn multipart_body_is_well_formed() {
+        let b = multipart("XX", &[("language", "fr")], b"RIFF");
+        assert_eq!(String::from_utf8(b).unwrap(), "--XX\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nfr\r\n--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--XX--\r\n");
     }
 
     #[test]

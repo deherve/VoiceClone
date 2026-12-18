@@ -6,6 +6,16 @@ Each release on GitHub carries the notes of its section below (English, then Fre
 Les versions avancent de 0.0.1 ; après le chiffre 9 on passe à la dizaine suivante : 0.1.8 → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0.
 Chaque release GitHub reprend les notes de sa section ci-dessous (anglais, puis français).
 
+## 0.2.5 - 2026-12-18
+
+**English**
+- **Faster Zonos with word check**: Whisper re-reads a candidate while the next one is generated (GPU and processor work together), and Whisper now stays loaded in a resident server instead of being relaunched for every check (whisper-cli remains the fallback; about 0.3 GB of RAM until the program closes). Measured with 4 passes on an RX 6700 XT: 57 s of audio 47.1 s -> 40.2 s, a short sentence 3.3 s -> 2.7 s. Qwen3-TTS speed is unchanged (about 9 times faster than real time on long texts).
+- **Model preloaded while you type**: the first keystroke in the editor loads the model (or starts the Zonos server) in the background, so the first generation no longer waits 4 to 12 s for it.
+
+**Français**
+- **Zonos plus rapide avec vérification des mots** : Whisper relit un candidat pendant que le suivant se génère (carte graphique et processeur travaillent ensemble), et Whisper reste chargé dans un serveur résident au lieu d'être relancé à chaque vérification (whisper-cli reste le secours ; environ 0,3 Go de RAM jusqu'à la fermeture du programme). Mesuré avec 4 passes sur une RX 6700 XT : 57 s d'audio 47,1 s -> 40,2 s, une phrase courte 3,3 s -> 2,7 s. La vitesse de Qwen3-TTS est inchangée (environ 9 fois plus rapide que le temps réel sur un long texte).
+- **Modèle préchargé pendant la frappe** : la première frappe dans l'éditeur charge le modèle (ou lance le serveur Zonos) en arrière-plan ; la première génération n'attend plus 4 à 12 s.
+
 ## 0.2.4 - 2026-11-14
 
 **English**

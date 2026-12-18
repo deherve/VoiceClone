@@ -535,6 +535,8 @@ function renderHighlight() {
 new ResizeObserver(() => renderHighlight()).observe($('text'));
 $('text').addEventListener('scroll', () => { $('hl-in').style.transform = `translateY(${-$('text').scrollTop}px)`; });
 $('text').addEventListener('input', renderHighlight);
+// Premiere frappe : le modele se charge pendant qu'on ecrit (la generation ne l'attend plus).
+$('text').addEventListener('input', () => invoke('preload').catch(() => {}), { once: true });
 
 function insertTag(tag) {
   const tx = $('text'), a = tx.selectionStart ?? tx.value.length, b = tx.selectionEnd ?? a;

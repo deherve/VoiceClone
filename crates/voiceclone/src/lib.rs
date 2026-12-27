@@ -126,9 +126,10 @@ fn busy() -> String {
 
 impl App {
     pub fn open(dir: PathBuf) -> R<Self> {
-        for d in ["profiles", "models"] {
-            fs::create_dir_all(dir.join(d)).map_err(e)?;
-        }
+        fs::create_dir_all(dir.join("profiles")).map_err(e)?;
+        // Le dossier des modeles peut etre un lien dont la cible a disparu (disque debranche) : l'application doit
+        // quand meme s'ouvrir ; le telechargement, lui, dira precisement ce qui ne va pas.
+        let _ = fs::create_dir_all(dir.join("models"));
         let store = Store::open(&dir.join("voiceclone.db"))?;
         // La langue choisie dans Parametres vaut aussi pour la version serveur (messages d'erreur MCP).
         if let Some(l) = store.setting("lang") {
@@ -284,15 +285,26 @@ impl App {
     /// Libere la RAM et la VRAM du modele ; il sera recharge au prochain `speak`.
     pub fn unload(&self) -> R<()> {
         let mut rt = self.try_rt().map_err(|_| busy())?;
+        self.stop_zonos()?;
         rt.voices.clear();
         rt.engine = None;
         rt.device = None;
         rt.note = None;
-        *self.zonos.lock().unwrap_or_else(PoisonError::into_inner) = None;
         Ok(())
     }
 
-    /// Moteur de synthese choisi (BANC D'ESSAI) : `Some` si Zonos 3 est actif.
+    /// Arrete le serveur Zonos. Une generation Zonos tient ce verrou pendant toute la synthese : on ne l'attend pas
+    /// (sinon la fenetre, qui execute ces commandes, resterait gelee jusqu'a la fin).
+    fn stop_zonos(&self) -> R<()> {
+        match self.zonos.try_lock() {
+            Ok(mut z) => *z = None,
+            Err(TryLockError::Poisoned(p)) => *p.into_inner() = None,
+            Err(TryLockError::WouldBlock) => return Err(busy()),
+        }
+        Ok(())
+    }
+
+    /// Moteur de synthese choisi : `Some` si Zonos 3 est actif.
     fn zonos_config(&self) -> Option<zonos::Config> {
         let st = self.store.lock().unwrap();
         (st.setting("engine").as_deref() == Some("zonos")).then(|| {
@@ -331,15 +343,20 @@ impl App {
         if engine == "zonos" && reference && !models::ZONOS.iter().filter(|m| !m.4).all(|m| self.models_dir().join(m.0).is_file()) {
             return Err(tr!("le clonage de référence demande deux modèles supplémentaires (Paramètres > Modèles)", "reference cloning needs two more models (Settings > Models)"));
         }
-        {
+        // Un changement de moteur ou de mode de voix libere l'autre moteur (VRAM) ; le bon est relance au prochain speak.
+        // Fait AVANT d'enregistrer : si une generation est en cours, on refuse et les reglages restent inchanges.
+        let changed = {
             let st = self.store.lock().unwrap();
-            st.set_setting("engine", engine)?;
-            st.set_setting("z_passes", &passes.clamp(1, 8).to_string())?;
-            st.set_setting("z_ref", if reference { "1" } else { "0" })?;
-            st.set_setting("z_expr", if expressive { "1" } else { "0" })?;
+            st.setting("engine").as_deref().unwrap_or("qwen") != engine || st.setting("z_ref").map_or(false, |v| v == "1") != reference
+        };
+        if changed {
+            self.unload()?;
         }
-        // Un changement de mode de voix ou de moteur libere l'autre moteur (VRAM) ; le bon est relance au prochain speak.
-        self.unload().or_else(|_| Ok(()))
+        let st = self.store.lock().unwrap();
+        st.set_setting("engine", engine)?;
+        st.set_setting("z_passes", &passes.clamp(1, 8).to_string())?;
+        st.set_setting("z_ref", if reference { "1" } else { "0" })?;
+        st.set_setting("z_expr", if expressive { "1" } else { "0" })
     }
 
     // ---------------------------------------------------------------- carte graphique
@@ -408,8 +425,9 @@ impl App {
     /// Sans effet si une generation est en cours ou si le modele manque ; les erreurs sont ignorees (speak les dira).
     pub fn preload(&self) {
         if self.zonos_config().is_some() {
-            let mut zs = self.zonos.lock().unwrap_or_else(PoisonError::into_inner);
-            if zs.is_none() {
+            // Verrou pris = une generation (ou un autre prechauffage) est deja en cours : rien a faire.
+            let Ok(mut zs) = self.zonos.try_lock() else { return };
+            if zs.as_mut().map_or(true, |s| !s.alive()) {
                 if let Some(home) = zonos::home() {
                     *zs = zonos::Server::start(&home, &self.models_dir().join("zonos"), &self.dir.join("zonos-server.log")).ok();
                 }
@@ -468,7 +486,7 @@ impl App {
         // Le moteur garde le fichier ouvert : on le decharge s'il s'en sert.
         let mut rt = self.try_rt().map_err(|_| busy())?;
         if file.starts_with("zonos/") {
-            *self.zonos.lock().unwrap_or_else(PoisonError::into_inner) = None; // le serveur garde les fichiers ouverts
+            self.stop_zonos()?; // le serveur garde les fichiers ouverts
         }
         if rt.engine.as_ref().is_some_and(|(f, _)| f == file || file == models::CODEC) {
             rt.voices.clear();
@@ -891,14 +909,19 @@ impl App {
                 rt.note = None;
             }
             let mut zs = self.zonos.lock().unwrap_or_else(PoisonError::into_inner);
-            if zs.is_none() {
+            // Un serveur arrete (plantage, memoire video saturee) est relance au lieu de faire echouer toutes les generations.
+            if zs.as_mut().map_or(true, |s| !s.alive()) {
+                *zs = None;
                 let home = zonos::home().ok_or_else(|| tr!("Zonos 3 n'est pas installé", "Zonos 3 is not installed"))?;
                 *zs = Some(zonos::Server::start(&home, &self.models_dir().join("zonos"), &self.dir.join("zonos-server.log"))?);
             }
             let srv = zs.as_mut().unwrap();
+            let mut zcfg = zcfg.clone();
             if zcfg.passes > 1 && transcribe::status(&self.dir)["installed"] != true {
                 warnings.push(tr!("vérification des mots impossible : Whisper n'est pas installé (Paramètres > Modèles)", "word check unavailable: Whisper is not installed (Settings > Models)"));
+                zcfg.passes = 1; // sans Whisper, plusieurs passes ne serviraient qu'a perdre du temps
             }
+            let zcfg = &zcfg;
             let mut ids: Vec<String> = vec![];
             for (vp, samples) in &cast {
                 // Echantillons bout a bout, 30 s au plus (l'empreinte de voix n'en demande pas davantage).
@@ -930,10 +953,21 @@ impl App {
                     _ => None,
                 })
                 .collect();
-            let check = |pcm: &[f32], code: &str| transcribe::transcribe(&self.dir, pcm, code).ok();
-            for (&k, (mut pcm, _)) in jobs.iter().zip(srv.synth_many(zcfg, &say, seed, &check)?) {
+            // Whisper ecrit « 22 », le texte envoye dit « vingt-deux » : on normalise la sortie comme l'entree.
+            let check = |pcm: &[f32], code: &str| transcribe::transcribe(&self.dir, pcm, code).ok().map(|h| normalize::numbers_to_words(&h, code));
+            let res = srv.synth_many(zcfg, &say, seed, &check);
+            // Erreur de connexion (et non reponse d'erreur du serveur) : il s'est probablement arrete, on le relance a la suite.
+            if matches!(&res, Err(m) if !m.starts_with("Zonos HTTP")) {
+                *zs = None;
+            }
+            let mut imperfect = 0;
+            for (&k, (mut pcm, score)) in jobs.iter().zip(res?) {
+                imperfect += usize::from(zcfg.passes > 1 && score > 0.0);
                 audio::trim_silence(&mut pcm, 50);
                 *pieces[k].lock().unwrap() = Some(Ok(pcm));
+            }
+            if imperfect > 0 {
+                warnings.push(tr!("{} morceau(x) gardé(s) avec des erreurs de mots résiduelles après {} passes (relisez-les)", "{} piece(s) kept with remaining word errors after {} passes (please review)", imperfect, zcfg.passes));
             }
           } else {
             let mut rt = self.rt.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1131,6 +1165,24 @@ mod tests {
         app.set_gpu(&best, "auto", "auto").unwrap();
         let (_engine, name, note) = app.load_engine(models::DEFAULT_TALKER).unwrap();
         assert_eq!((name, note), (best, None));
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn engine_commands_do_not_wait_for_a_running_zonos_generation() {
+        let dir = std::env::temp_dir().join(format!("voiceclone-zbusy-{}", std::process::id()));
+        let app = App::open(dir.clone()).unwrap();
+        app.store.lock().unwrap().set_setting("engine", "zonos").unwrap();
+        // Une generation Zonos tient ce verrou pendant toute la synthese.
+        let generating = app.zonos.lock().unwrap();
+        assert!(app.unload().unwrap_err().contains("génération"), "unload ne doit pas bloquer");
+        assert!(app.set_engine_settings("qwen", 4, false, true).is_err(), "changer de moteur est refuse");
+        assert_eq!(app.store.lock().unwrap().setting("engine").as_deref(), Some("zonos"), "reglages inchanges");
+        assert!(app.delete_model("zonos/steer.gguf").is_err());
+        app.preload(); // rend la main au lieu d'attendre
+        drop(generating);
+        app.unload().unwrap();
         drop(app);
         let _ = fs::remove_dir_all(dir);
     }

@@ -1,6 +1,6 @@
-//! Moteur Zonos 3 (BANC D'ESSAI, hors version publiee) : un `zonos3-server` local, lance a la demande, qui sert l'HTTP
-//! sur 127.0.0.1. Chaque morceau est genere en plusieurs candidats (graines differentes) ; Whisper relit chacun et on
-//! garde celui qui a le moins d'erreurs de mots (puis le premier a zero erreur arrete la recherche).
+//! Moteur Zonos 3 : un `zonos3-server` local, lance a la demande sur un port libre, qui sert l'HTTP sur 127.0.0.1.
+//! Chaque morceau est genere en plusieurs candidats (graines differentes) ; Whisper relit chacun et on garde celui qui
+//! a le moins d'erreurs de mots (puis le premier a zero erreur arrete la recherche).
 use crate::{e, R};
 use serde_json::{json, Value};
 use std::{
@@ -10,7 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const PORT: u16 = 17996;
+/// Port libre choisi par le systeme : un autre programme ne peut pas se faire passer pour notre serveur sur un port connu
+/// d'avance. (Entre le choix et le lancement, un autre processus pourrait le prendre : le serveur enfant le detecte,
+/// il s'arrete et `Server::start` le signale.)
+pub(crate) fn free_port() -> R<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(e)?;
+    Ok(l.local_addr().map_err(e)?.port())
+}
 
 /// Reglages lus dans la base (Parametres > Zonos 3).
 #[derive(Clone, Debug)]
@@ -34,6 +40,7 @@ pub fn home() -> Option<PathBuf> {
 
 pub struct Server {
     child: Child,
+    port: u16,
     ids: HashMap<String, String>, // signature de voix -> identifiant d'empreinte du serveur
 }
 
@@ -44,12 +51,12 @@ impl Drop for Server {
     }
 }
 
-fn url(path: &str) -> String {
-    format!("http://127.0.0.1:{PORT}{path}")
+fn url(port: u16, path: &str) -> String {
+    format!("http://127.0.0.1:{port}{path}")
 }
 
-fn post(path: &str, body: &Value, secs: u64) -> R<Vec<u8>> {
-    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(secs)).build().post(&url(path)).set("X-TTS-Session-ID", "voiceclone").set("Content-Type", "application/json").send_string(&body.to_string());
+fn post(port: u16, path: &str, body: &Value, secs: u64) -> R<Vec<u8>> {
+    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(secs)).build().post(&url(port, path)).set("X-TTS-Session-ID", "voiceclone").set("Content-Type", "application/json").send_string(&body.to_string());
     match r {
         Ok(resp) => {
             let mut v = vec![];
@@ -136,20 +143,22 @@ impl Server {
             return Err(format!("modèle Zonos introuvable : {}", model.display()));
         }
         let logf = std::fs::File::create(log).map_err(e)?;
+        let port = free_port()?;
         let mut cmd = Command::new(home.join("zonos3-server.exe"));
-        cmd.current_dir(home).arg(&model).args(["--gpu", "--port", &PORT.to_string()]).stdout(Stdio::from(logf.try_clone().map_err(e)?)).stderr(Stdio::from(logf)).stdin(Stdio::null());
+        cmd.current_dir(home).arg(&model).args(["--gpu", "--port", &port.to_string()]).stdout(Stdio::from(logf.try_clone().map_err(e)?)).stderr(Stdio::from(logf)).stdin(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
         let child = cmd.spawn().map_err(|x| format!("impossible de lancer zonos3-server : {x}"))?;
         crate::jobs::adopt(&child);
-        let mut s = Server { child, ids: HashMap::new() };
+        let mut s = Server { child, port, ids: HashMap::new() };
         let t0 = Instant::now();
         loop {
-            if ureq::get(&url("/v2/capabilities")).timeout(Duration::from_secs(2)).call().is_ok() {
-                return Ok(s);
-            }
+            // D'abord notre enfant : s'il est mort, la reponse eventuelle du port ne vient pas de lui.
             if let Some(st) = s.child.try_wait().map_err(e)? {
                 return Err(format!("zonos3-server s'est arrêté ({st}) ; voir {}", log.display()));
+            }
+            if ureq::get(&url(port, "/v2/capabilities")).timeout(Duration::from_secs(2)).call().is_ok() {
+                return Ok(s);
             }
             if t0.elapsed() > Duration::from_secs(180) {
                 return Err("zonos3-server ne répond pas (180 s)".into());
@@ -158,12 +167,17 @@ impl Server {
         }
     }
 
+    /// Le processus du serveur tourne encore (un plantage, par exemple memoire video saturee, l'arrete sans prevenir).
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Enregistre (une fois par signature) l'audio de reference d'une voix et renvoie son identifiant.
     pub fn speaker(&mut self, signature: &str, name: &str, wav_bytes: &[u8]) -> R<String> {
         if let Some(id) = self.ids.get(signature) {
             return Ok(id.clone());
         }
-        let raw = post("/v2/speakers", &json!({"label": name, "speaker_audio_base64": b64(wav_bytes), "speaker_audio_name": format!("{name}.wav")}), 300)?;
+        let raw = post(self.port, "/v2/speakers", &json!({"label": name, "speaker_audio_base64": b64(wav_bytes), "speaker_audio_name": format!("{name}.wav")}), 300)?;
         let j: Value = serde_json::from_slice(&raw).map_err(e)?;
         let id = j["id"].as_str().or_else(|| j["speaker"]["id"].as_str()).ok_or("réponse Zonos sans identifiant de voix")?.to_string();
         self.ids.insert(signature.into(), id.clone());
@@ -176,7 +190,7 @@ impl Server {
         if cfg.expressive {
             body["controls"] = json!({"disfluency.disfluent": 2, "delivery.conversational": 2});
         }
-        let raw = post("/v2/generate", &body, 900)?;
+        let raw = post(self.port, "/v2/generate", &body, 900)?;
         let r = hound::WavReader::new(std::io::Cursor::new(raw)).map_err(e)?;
         let spec = r.spec();
         let samples: Vec<f32> = match spec.sample_format {
@@ -197,12 +211,13 @@ impl Server {
     }
 }
 
-/// Ce que Whisper entend (texte, langue) ; `None` : verification impossible.
+/// Ce que Whisper entend (audio, langue), deja normalise comme le texte envoye ; `None` : rien compris ou Whisper en panne.
 pub type Check<'a> = &'a (dyn Fn(&[f32], &str) -> Option<String> + Sync);
 
 /// Une « tournee » genere un candidat pour chaque texte encore imparfait, et Whisper relit chacun pendant que le suivant
 /// se genere (carte graphique et processeur travaillent ensemble). On s'arrete des qu'un texte a zero erreur ; sinon on
-/// garde le candidat qui en a le moins. Retourne l'audio 24 kHz et le taux d'erreur de mots (NaN : non verifie).
+/// garde le candidat qui en a le moins. Un candidat muet, trop court ou que Whisper ne comprend pas vaut 1,0 (jamais
+/// « parfait »). Retourne l'audio 24 kHz et le taux d'erreur de mots (0 partout si `passes` vaut 1 : pas de verification).
 fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i64) -> R<Vec<f32>>, check: Check) -> R<Vec<(Vec<f32>, f64)>> {
     let mut best: Vec<Option<(f64, Vec<f32>)>> = jobs.iter().map(|_| None).collect();
     for round in 0..passes.max(1) {
@@ -215,7 +230,13 @@ fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i6
         let produced: R<()> = std::thread::scope(move |s| {
             s.spawn(move || {
                 for (j, pcm) in rx {
-                    let score = if passes > 1 && pcm.len() > crate::audio::SR as usize / 4 { check(&pcm, jobs[j].1).map_or(f64::NAN, |h| wer(jobs[j].0, &h)) } else { 0.0 };
+                    let score = if passes <= 1 || words(jobs[j].0).is_empty() {
+                        0.0
+                    } else if pcm.len() <= crate::audio::SR as usize / 4 {
+                        1.0
+                    } else {
+                        check(&pcm, jobs[j].1).map_or(1.0, |h| wer(jobs[j].0, &h))
+                    };
                     if done_tx.send((j, pcm, score)).is_err() {
                         break;
                     }
@@ -271,6 +292,31 @@ mod tests {
         // Une seule passe : pas de verification (score 0), un seul appel.
         let r = best_of(&[("a", "fr"), ("b", "fr")], 1, 5, &gen, &check).unwrap();
         assert_eq!((r.len(), r[1].1), (2, 0.0));
+    }
+
+    #[test]
+    fn best_of_never_accepts_silent_or_unchecked_candidates() {
+        // Graine 0 : 100 echantillons (muet) ; graine 1 : audio correct. Le muet ne doit pas etre garde.
+        let gen = |_: usize, seed: i64| -> R<Vec<f32>> { Ok(vec![0.5; if seed == 0 { 100 } else { 7000 }]) };
+        let heard = |_: &[f32], _: &str| Some("bonjour a tous".to_string());
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &heard).unwrap();
+        assert_eq!((r[0].0.len(), r[0].1), (7000, 0.0));
+        // Whisper ne comprend rien (ou est en panne) : jamais « parfait », toutes les passes sont utilisees.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let gen = |_: usize, _: i64| -> R<Vec<f32>> {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![0.5; 7000])
+        };
+        let nothing = |_: &[f32], _: &str| None;
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &nothing).unwrap();
+        assert_eq!((r[0].1, calls.load(std::sync::atomic::Ordering::Relaxed)), (1.0, 3));
+    }
+
+    #[test]
+    fn whisper_digits_match_spoken_numbers() {
+        // Le texte envoye a Zonos a les nombres en lettres ; Whisper ecrit « 22 » : une fois normalise, plus d'erreur.
+        let heard = crate::normalize::numbers_to_words("Il y a 22 chats", "fr");
+        assert_eq!(wer("il y a vingt-deux chats", &heard), 0.0, "{heard}");
     }
 
     #[test]

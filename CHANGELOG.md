@@ -6,6 +6,22 @@ Each release on GitHub carries the notes of its section below (English, then Fre
 Les versions avancent de 0.0.1 ; après le chiffre 9 on passe à la dizaine suivante : 0.1.8 → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0.
 Chaque release GitHub reprend les notes de sa section ci-dessous (anglais, puis français).
 
+## 0.2.6 - 2026-12-27
+
+**English**
+- **Zonos word check no longer accepts bad pieces**: a silent, too short or unintelligible candidate (or a Whisper failure) used to be kept as "perfect"; it now counts as an error and is regenerated, and a warning lists pieces that still have word errors after all passes. Whisper's output is normalised like the text sent (digits vs spelled-out numbers), so a correct piece such as "Il y a 22 chats" now passes on the first try instead of using all 4 passes. Without Whisper installed, Zonos uses a single pass.
+- **Zonos server restarts by itself**: a stopped or crashed `zonos3-server` is detected and relaunched instead of making every later generation fail. Zonos and Whisper servers now listen on a free port chosen at each launch, so no other program can impersonate them on a known port.
+- **No more frozen window**: unloading the model, changing engine or deleting a Zonos model while a Zonos generation runs now answers "generation in progress" instead of freezing until it ends (settings stay unchanged).
+- **A stuck Whisper server is discarded** (it used to be reused, waiting up to 5 minutes each time); the delay is now 2 minutes.
+- **Models folder that is a dead link**: the program opens instead of crashing, and the download names the folder ("the folder … is a link whose target no longer exists").
+
+**Français**
+- **La vérification des mots Zonos n'accepte plus les morceaux défectueux** : un candidat muet, trop court ou incompréhensible (ou une panne de Whisper) était gardé comme « parfait » ; il compte maintenant comme une erreur et est regénéré, et un avertissement signale les morceaux qui gardent des erreurs de mots après toutes les passes. La sortie de Whisper est normalisée comme le texte envoyé (chiffres et nombres en lettres) : un morceau correct comme « Il y a 22 chats » passe maintenant dès la première tentative au lieu d'utiliser les 4 passes. Sans Whisper installé, Zonos fait une seule passe.
+- **Le serveur Zonos se relance tout seul** : un `zonos3-server` arrêté ou planté est détecté et relancé, au lieu de faire échouer toutes les générations suivantes. Les serveurs Zonos et Whisper écoutent sur un port libre choisi à chaque lancement : aucun autre programme ne peut se faire passer pour eux sur un port connu.
+- **Plus de fenêtre gelée** : décharger le modèle, changer de moteur ou supprimer un modèle Zonos pendant une génération Zonos répond maintenant « génération en cours » au lieu de geler jusqu'à la fin (les réglages restent inchangés).
+- **Un serveur Whisper bloqué est écarté** (il était réutilisé, avec jusqu'à 5 minutes d'attente à chaque fois) ; le délai passe à 2 minutes.
+- **Dossier des modèles qui est un lien cassé** : le programme s'ouvre au lieu de planter, et le téléchargement nomme le dossier (« le dossier … est un lien dont la cible n'existe plus »).
+
 ## 0.2.5 - 2026-12-18
 
 **English**

@@ -174,7 +174,8 @@ pub fn transcribe(data_dir: &Path, pcm: &[f32], lang: &str) -> R<String> {
 // ---- Serveur Whisper residant : lancer whisper-cli recharge le modele a chaque appel (environ 3 s pour 3 s de parole).
 // whisper-server le garde en memoire (environ 0,3 Go de RAM) jusqu'a la fermeture du programme ; `stop_server` le libere
 // avant une reinstallation ou une suppression de Whisper.
-const SERVER_PORT: u16 = 17998;
+// Port libre choisi a chaque lancement (aucun autre programme ne peut se faire passer pour le serveur).
+static SERVER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 static SERVER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
 pub fn stop_server() {
@@ -197,13 +198,15 @@ fn multipart(boundary: &str, fields: &[(&str, &str)], wav: &[u8]) -> Vec<u8> {
 }
 
 fn server_run(d: &Path, wav: &Path, lang: &str) -> R<String> {
-    let url = format!("http://127.0.0.1:{SERVER_PORT}");
     let mut g = SERVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if g.as_mut().map_or(true, |c| c.try_wait().map_or(true, |s| s.is_some())) {
         let exe = find_file(&d.join("bin"), "whisper-server.exe").ok_or("whisper-server.exe manque")?;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let port = crate::zonos::free_port()?;
+        SERVER_PORT.store(port, Ordering::Relaxed);
+        let url = format!("http://127.0.0.1:{port}");
         let mut cmd = Command::new(exe);
-        cmd.arg("-m").arg(d.join(MODEL_FILE)).args(["--host", "127.0.0.1", "--port", &SERVER_PORT.to_string(), "-t", &threads.to_string()]);
+        cmd.arg("-m").arg(d.join(MODEL_FILE)).args(["--host", "127.0.0.1", "--port", &port.to_string(), "-t", &threads.to_string()]);
         cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
@@ -214,20 +217,31 @@ fn server_run(d: &Path, wav: &Path, lang: &str) -> R<String> {
         // Pret des qu'il repond (meme par une erreur HTTP) ; s'il s'arrete ou tarde trop : repli sur whisper-cli.
         while matches!(ureq::get(&url).timeout(Duration::from_secs(2)).call(), Err(ureq::Error::Transport(_))) {
             if g.as_mut().map_or(true, |c| c.try_wait().map_or(true, |s| s.is_some())) || t0.elapsed() > Duration::from_secs(30) {
-                if let Some(mut c) = g.take() {
-                    let _ = c.kill();
-                }
+                kill_server(&mut g);
                 return Err("whisper-server ne démarre pas".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    let url = format!("http://127.0.0.1:{}", SERVER_PORT.load(Ordering::Relaxed));
     let boundary = "----voiceclone-whisper";
     let body = multipart(boundary, &[("language", lang), ("response_format", "text"), ("temperature", "0.0")], &fs::read(wav).map_err(e)?);
-    let r = ureq::AgentBuilder::new().timeout(TIMEOUT).build().post(&format!("{url}/inference")).set("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send_bytes(&body);
+    // 2 minutes : une relecture normale dure quelques secondes.
+    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build().post(&format!("{url}/inference")).set("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send_bytes(&body);
     match r {
         Ok(resp) => resp.into_string().map_err(e),
-        Err(x) => Err(x.to_string()),
+        Err(x) => {
+            // Serveur bloque ou en erreur : on le jette (le suivant repart d'un serveur neuf) ; whisper-cli prend le relais.
+            kill_server(&mut g);
+            Err(x.to_string())
+        }
+    }
+}
+
+fn kill_server(g: &mut Option<std::process::Child>) {
+    if let Some(mut c) = g.take() {
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 

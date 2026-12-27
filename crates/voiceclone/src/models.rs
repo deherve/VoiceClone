@@ -41,13 +41,22 @@ pub fn url(file: &str) -> Option<String> {
     }
 }
 
+/// Premier dossier parent qui est un lien (symbolique ou jonction) vers une cible absente : Windows repond alors
+/// « Impossible de creer un fichier deja existant » (erreur 183), sans nom de dossier.
+fn dead_link(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find(|a| a.symlink_metadata().is_ok() && !a.exists()).map(Path::to_path_buf)
+}
+
 /// Telecharge `url` vers `dest` en passant par `dest.part` ; reprend un `.part` existant.
 // shortcut: integrite verifiee par la taille seulement (HTTPS) ; comparer au sha256 publie par
 // Hugging Face si des fichiers corrompus apparaissent.
 pub fn download(url: &str, dest: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> R<()> {
     let part = PathBuf::from(format!("{}.part", dest.display()));
     if let Some(d) = dest.parent() {
-        fs::create_dir_all(d).map_err(e)?;
+        fs::create_dir_all(d).map_err(|x| match dead_link(d) {
+            Some(l) => tr!("le dossier « {} » est un lien dont la cible n'existe plus (disque débranché ou dossier supprimé) : rebranchez-la ou supprimez le lien", "the folder \"{}\" is a link whose target no longer exists (disconnected drive or deleted folder): reconnect it or remove the link", l.display()),
+            None => tr!("impossible de créer le dossier « {} » : {}", "cannot create the folder \"{}\": {}", d.display(), x),
+        })?;
     }
     let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     // Delais : sans eux, une connexion figee bloque le telechargement (et son annulation) indefiniment.
@@ -97,6 +106,23 @@ pub fn download(url: &str, dest: &Path, cancel: &AtomicBool, progress: &dyn Fn(u
 mod tests {
     use super::*;
     use std::sync::{atomic::AtomicUsize, Arc};
+
+    #[cfg(windows)]
+    #[test]
+    fn dead_junction_is_named() {
+        let base = std::env::temp_dir().join(format!("voiceclone-junction-{}", std::process::id()));
+        let (target, link) = (base.join("cible"), base.join("models"));
+        fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(made.status.success(), "mklink : {}", String::from_utf8_lossy(&made.stdout));
+        assert_eq!(dead_link(&link.join("zonos")), None, "lien vivant : rien a signaler");
+        fs::remove_dir(&target).unwrap();
+        assert_eq!(dead_link(&link.join("zonos")), Some(link.clone()));
+        let err = download("http://127.0.0.1:9/x", &link.join("zonos").join("m.gguf"), &AtomicBool::new(false), &|_, _| {}).unwrap_err();
+        assert!(err.contains("models"), "{err}");
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn urls_follow_the_catalog() {

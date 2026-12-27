@@ -1082,12 +1082,12 @@ for (const id of ['gpu-device', 'gpu-fa', 'gpu-clamp']) $(id).onchange = saveGpu
 let installing = null; // id du composant en cours d'installation
 async function installComponent(c) {
   const st = $('comp-status');
-  if (!(await ask(t(c.id === 'vulkan' ? 'comp.confirm_vulkan' : 'comp.confirm_cuda')))) return;
+  if (!(await ask(t({ vulkan: 'comp.confirm_vulkan', cuda: 'comp.confirm_cuda', ffmpeg: 'comp.confirm_ffmpeg' }[c.id])))) return;
   installing = c.id;
   await loadComponents();
   try {
     const result = await invoke('install_component', { id: c.id });
-    say(st, t(result === 'launched' ? 'comp.done_launched' : 'comp.done_installed'));
+    say(st, t({ launched: 'comp.done_launched', ffmpeg: 'comp.done_ffmpeg' }[result] || 'comp.done_installed'));
   } catch (e) { fail(st, e); }
   installing = null;
   await loadComponents();
@@ -1097,8 +1097,9 @@ async function loadComponents() {
   const list = await invoke('components');
   const open = (key, label) => { const b = el('button', { type: 'button', className: 'ghost', textContent: label }); b.onclick = () => invoke('open_official', { key }).catch((e) => fail($('comp-status'), e)); return b; };
   $('comp-list').replaceChildren(...list.map((c) => {
-    const title = t(`comp.${c.id}`);
+    const title = t({ mp3: 'comp.mp3', vulkan: 'comp.vulkan', cuda: 'comp.cuda', ffmpeg: 'comp.ffmpeg' }[c.id]);
     const stateKey = { mp3: 'comp.mp3_state', vulkan: c.state === 'installed' ? 'comp.vulkan_ok' : 'comp.vulkan_missing',
+      ffmpeg: c.state === 'installed' ? 'comp.ffmpeg_ok' : 'comp.ffmpeg_missing',
       cuda: { not_applicable: 'comp.cuda_na', driver_missing: 'comp.cuda_driver', module_missing: 'comp.cuda_module', runtime_missing: 'comp.cuda_runtime', installed: 'comp.cuda_ok' }[c.state] }[c.id];
     const ok = c.state === 'installed' || c.state === 'builtin';
     const row = el('div', { className: 'row' });
@@ -1111,7 +1112,7 @@ async function loadComponents() {
       row.append(bar, cancel);
     } else {
       if (c.can_install) {
-        const b = el('button', { type: 'button', textContent: t(c.id === 'vulkan' ? 'comp.install_vulkan' : 'comp.install_cuda', { size: size(c.size_mb) }), disabled: installing !== null });
+        const b = el('button', { type: 'button', textContent: t({ vulkan: 'comp.install_vulkan', cuda: 'comp.install_cuda', ffmpeg: 'comp.install_ffmpeg' }[c.id], { size: size(c.size_mb) }), disabled: installing !== null });
         b.onclick = () => installComponent(c);
         row.append(b);
       }

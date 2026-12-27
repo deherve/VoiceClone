@@ -146,10 +146,22 @@ impl Server {
         if !model.is_file() {
             return Err(tr!("modèle Zonos introuvable : {}", "Zonos model not found: {}", model.display()));
         }
+        // Le serveur lance ffmpeg.exe pour lire l'audio de reference : le dire clairement plutot que d'echouer plus tard en HTTP 400.
+        let data = crate::data_dir().ok();
+        if !data.as_deref().is_some_and(crate::components::has_ffmpeg) {
+            return Err(tr!("ffmpeg est requis par Zonos : installez-le dans Paramètres > Composants et outils", "Zonos needs ffmpeg: install it in Settings > Components and tools"));
+        }
         let logf = std::fs::File::create(log).map_err(e)?;
         let port = free_port()?;
         let mut cmd = Command::new(home.join("zonos3-server.exe"));
         cmd.current_dir(home).arg(&model).args(["--gpu", "--port", &port.to_string()]).stdout(Stdio::from(logf.try_clone().map_err(e)?)).stderr(Stdio::from(logf)).stdin(Stdio::null());
+        if let Some(dir) = data.as_deref().map(crate::components::ffmpeg_dir).filter(|d| d.join("ffmpeg.exe").is_file()) {
+            let mut paths = vec![dir];
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
         let child = cmd.spawn().map_err(|x| tr!("impossible de lancer zonos3-server : {}", "cannot start zonos3-server: {}", x))?;

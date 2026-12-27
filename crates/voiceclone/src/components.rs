@@ -31,6 +31,13 @@ const CUDA_BASE: &str = "https://developer.download.nvidia.com/compute/cuda/redi
 const CUDA_PACKAGES: [&str; 2] = ["cuda_cudart", "libcublas"];
 const CUDA_MB: u64 = 528;
 
+// ---- ffmpeg (gyan.dev, build « essentials » versionnee). Zonos lance `ffmpeg.exe` pour lire l'audio de reference : sans lui,
+// le serveur repond « could not decode the reference audio ». Telecharge a la demande (le zip fait 119 Mo, licence GPL :
+// on ne le redistribue pas), SHA-256 fixe ; seul `bin/ffmpeg.exe` est extrait.
+const FFMPEG_URL: &str = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip";
+const FFMPEG_SHA256: &str = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd";
+const FFMPEG_MB: u64 = 119;
+
 /// Pages officielles qu'on accepte d'ouvrir dans le navigateur.
 pub fn official_page(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -68,6 +75,16 @@ pub(crate) fn exe_dir() -> Option<PathBuf> {
 
 pub fn cuda_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("cuda")
+}
+
+pub fn ffmpeg_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("ffmpeg")
+}
+
+/// ffmpeg est utilisable : installe par VoiceClone, ou deja present dans le PATH de l'utilisateur.
+pub fn has_ffmpeg(data_dir: &Path) -> bool {
+    ffmpeg_dir(data_dir).join("ffmpeg.exe").is_file()
+        || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("ffmpeg.exe").is_file())
 }
 
 /// Noms des cartes graphiques (une seule interrogation de Windows par lancement).
@@ -116,6 +133,8 @@ pub fn status(data_dir: &Path) -> Value {
         {"id": "mp3", "state": "builtin"},
         {"id": "vulkan", "state": if vulkan { "installed" } else { "missing" }, "can_install": !vulkan, "size_mb": VULKAN_MB,
          "source": "sdk.lunarg.com", "gpus": names},
+        {"id": "ffmpeg", "state": if has_ffmpeg(data_dir) { "installed" } else { "missing" }, "can_install": !has_ffmpeg(data_dir), "size_mb": FFMPEG_MB,
+         "source": "www.gyan.dev"},
         {"id": "cuda", "state": cuda_state, "can_install": cuda_state == "runtime_missing", "size_mb": CUDA_MB,
          "source": "developer.download.nvidia.com", "nvidia": nvidia, "driver": driver, "module": module, "runtime": runtime},
     ])
@@ -207,6 +226,38 @@ fn extract_cuda_dlls(zip_path: &Path, dest: &Path) -> R<Vec<String>> {
     Ok(done)
 }
 
+/// Extrait seulement `bin/ffmpeg.exe` de l'archive, sous le nom `ffmpeg.exe` : aucun chemin de l'archive n'est utilise pour ecrire.
+fn extract_ffmpeg(zip_path: &Path, dest: &Path) -> R<()> {
+    let mut z = zip::ZipArchive::new(fs::File::open(zip_path).map_err(e)?).map_err(e)?;
+    fs::create_dir_all(dest).map_err(e)?;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).map_err(e)?;
+        let n = f.name().replace('\\', "/").to_ascii_lowercase();
+        if !f.is_file() || !(n == "bin/ffmpeg.exe" || n.ends_with("/bin/ffmpeg.exe")) || n.contains("..") {
+            continue;
+        }
+        let tmp = dest.join("ffmpeg.exe.part");
+        std::io::copy(&mut f, &mut fs::File::create(&tmp).map_err(e)?).map_err(e)?;
+        fs::rename(&tmp, dest.join("ffmpeg.exe")).map_err(e)?;
+        return Ok(());
+    }
+    Err(tr!("ffmpeg.exe introuvable dans l'archive téléchargée", "ffmpeg.exe not found in the downloaded archive"))
+}
+
+fn install_ffmpeg(data_dir: &Path, cancel: &AtomicBool, progress: &dyn Fn(&str, u64, u64)) -> R<()> {
+    let zip = downloads_dir(data_dir)?.join("ffmpeg-9.1-essentials_build.zip");
+    models::download(FFMPEG_URL, &zip, cancel, &|d, t| progress("download", d, t))?;
+    progress("verify", 0, 0);
+    if sha256_file(&zip)? != FFMPEG_SHA256 {
+        let _ = fs::remove_file(&zip);
+        return Err(tr!("ffmpeg : empreinte SHA-256 différente de la version officielle, fichier supprimé", "ffmpeg: SHA-256 differs from the official release, file deleted"));
+    }
+    progress("extract", 0, 0);
+    extract_ffmpeg(&zip, &ffmpeg_dir(data_dir))?;
+    let _ = fs::remove_file(&zip);
+    Ok(())
+}
+
 /// Adresse d'un paquet NVIDIA : seulement des chemins relatifs sobres, relatifs au depot officiel.
 fn nvidia_package(manifest: &Value, pkg: &str) -> R<(String, String)> {
     let p = &manifest[pkg]["windows-x86_64"];
@@ -262,6 +313,10 @@ pub fn install(id: &str, data_dir: &Path, cancel: &AtomicBool, progress: &dyn Fn
             install_cuda_packages(data_dir, &cuda_dir(data_dir), &CUDA_PACKAGES, cancel, progress)?;
             Ok("installed")
         }
+        "ffmpeg" => {
+            install_ffmpeg(data_dir, cancel, progress)?;
+            Ok("ffmpeg")
+        }
         "mp3" => Err(tr!("LAME est intégré à l'application : rien à installer", "LAME is built into the application: nothing to install")),
         other => Err(tr!("composant inconnu : {}", "unknown component: {}", other)),
     }
@@ -295,6 +350,31 @@ mod tests {
         assert_eq!(got, ["cublasLt64_12.dll", "cudart64_12.dll"]);
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2, "rien d'autre n'est ecrit, rien hors du dossier");
         assert!(!dir.join("escape.dll").exists() && !dir.parent().unwrap().join("escape.dll").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_ffmpeg_exe_is_extracted_from_the_archive() {
+        let dir = std::env::temp_dir().join(format!("voiceclone-ff-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("t.zip");
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for (name, data) in [("ffmpeg-9.1/bin/ffprobe.exe", "probe"), ("ffmpeg-9.1/bin/ffmpeg.exe", "exe"), ("../escape.exe", "x"), ("ffmpeg-9.1/doc/ffmpeg.exe.txt", "x")] {
+                w.start_file(name, o).unwrap();
+                w.write_all(data.as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let out = dir.join("ffmpeg");
+        extract_ffmpeg(&zip_path, &out).unwrap();
+        assert_eq!(fs::read(out.join("ffmpeg.exe")).unwrap(), b"exe");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1, "rien d'autre n'est ecrit");
+        let empty = dir.join("e.zip");
+        zip::ZipWriter::new(fs::File::create(&empty).unwrap()).finish().unwrap();
+        assert!(extract_ffmpeg(&empty, &dir.join("x")).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -342,6 +422,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("voiceclone-vk-{}", std::process::id()));
         let exe = fetch_vulkan_installer(&dir, &AtomicBool::new(false), &|_, _, _| {}).unwrap();
         assert!(exe.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Reseau : telecharge le vrai ffmpeg (119 Mo), verifie le SHA-256 fixe dans le code et extrait ffmpeg.exe.
+    #[test]
+    #[ignore = "telecharge 119 Mo"]
+    fn official_ffmpeg_installs() {
+        let dir = std::env::temp_dir().join(format!("voiceclone-ffo-{}", std::process::id()));
+        install_ffmpeg(&dir, &AtomicBool::new(false), &|_, _, _| {}).unwrap();
+        assert!(ffmpeg_dir(&dir).join("ffmpeg.exe").metadata().unwrap().len() > 1_000_000);
         let _ = fs::remove_dir_all(dir);
     }
 

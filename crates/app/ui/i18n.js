@@ -206,6 +206,11 @@ Modèle et codec téléchargés (VoiceClone, Paramètres, Modèles) ; la voix do
     'comp.stage_extract': 'Extraction…', 'comp.stage_launch': "Lancement de l'installation…",
     'comp.done_launched': "Le programme d'installation est lancé : confirmez dans la fenêtre Windows, puis relancez VoiceClone.",
     'comp.done_installed': 'Bibliothèques installées. Relancez VoiceClone pour les utiliser.',
+    'comp.ffmpeg': 'ffmpeg (voix Zonos)', 'comp.ffmpeg_ok': 'Installé.',
+    'comp.ffmpeg_missing': "Absent : Zonos en a besoin pour lire l'audio de référence de la voix. Sans lui, la génération Zonos échoue.",
+    'comp.install_ffmpeg': 'Installer ffmpeg (gyan.dev, {size})',
+    'comp.confirm_ffmpeg': "Télécharger ffmpeg depuis www.gyan.dev (environ 119 Mo) ?\n\nL'archive est vérifiée avec une empreinte SHA-256 fixée dans VoiceClone ; seul ffmpeg.exe est copié dans le dossier de données de VoiceClone.",
+    'comp.done_ffmpeg': 'ffmpeg installé. Zonos peut maintenant être utilisé.',
 
     // Modeles et memoire
     'models.title': 'Modèles',
@@ -417,6 +422,11 @@ Model and codec downloaded (VoiceClone, Settings, Models); the voice needs at le
     'comp.stage_extract': 'Extracting…', 'comp.stage_launch': 'Starting the installer…',
     'comp.done_launched': 'The installer is started: confirm in the Windows window, then restart VoiceClone.',
     'comp.done_installed': 'Libraries installed. Restart VoiceClone to use them.',
+    'comp.ffmpeg': 'ffmpeg (Zonos voice)', 'comp.ffmpeg_ok': 'Installed.',
+    'comp.ffmpeg_missing': "Missing: Zonos needs it to read the voice's reference audio. Without it, Zonos generation fails.",
+    'comp.install_ffmpeg': 'Install ffmpeg (gyan.dev, {size})',
+    'comp.confirm_ffmpeg': 'Download ffmpeg from www.gyan.dev (about 119 MB)?\n\nThe archive is checked against a SHA-256 hash fixed in VoiceClone; only ffmpeg.exe is copied into the VoiceClone data folder.',
+    'comp.done_ffmpeg': 'ffmpeg installed. Zonos can now be used.',
 
     'models.title': 'Models',
     'models.hint': 'A synthesis model and the audio codec are required. The files come from {source}. Changing the model takes effect at the next generation.',

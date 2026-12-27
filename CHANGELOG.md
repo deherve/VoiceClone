@@ -6,6 +6,18 @@ Each release on GitHub carries the notes of its section below (English, then Fre
 Les versions avancent de 0.0.1 ; après le chiffre 9 on passe à la dizaine suivante : 0.1.8 → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0.
 Chaque release GitHub reprend les notes de sa section ci-dessous (anglais, puis français).
 
+## 0.2.8 - 2026-12-27
+
+**English**
+- **Zonos works on a clean PC**: the Zonos server needs `ffmpeg.exe` to read a voice's reference audio, and it was not in the archive (Zonos failed with "could not decode the reference audio"). Settings > Models > Components and tools now has an **ffmpeg** entry: one click downloads it from gyan.dev (119 MB, SHA-256 fixed in the program, only `ffmpeg.exe` is kept) into the VoiceClone data folder. An ffmpeg already in your PATH is also used.
+- If ffmpeg is missing, Zonos now says so and points to Settings, instead of a raw HTTP 400 error.
+- Tested on a clean Windows 11 virtual machine: install, model downloads, Qwen3-TTS and Zonos generation (with Whisper word check), Cancel button.
+
+**Français**
+- **Zonos fonctionne sur un PC vierge** : le serveur Zonos a besoin de `ffmpeg.exe` pour lire l'audio de référence d'une voix, et il n'était pas dans l'archive (Zonos échouait avec « could not decode the reference audio »). Paramètres > Modèles > Composants et outils propose maintenant **ffmpeg** : un clic le télécharge depuis gyan.dev (119 Mo, SHA-256 fixé dans le programme, seul `ffmpeg.exe` est conservé) dans le dossier de données de VoiceClone. Un ffmpeg déjà présent dans le PATH est aussi utilisé.
+- Si ffmpeg manque, Zonos le dit et renvoie vers les Paramètres, au lieu d'une erreur HTTP 400 brute.
+- Testé sur une machine virtuelle Windows 11 vierge : installation, téléchargement des modèles, génération Qwen3-TTS et Zonos (avec vérification des mots par Whisper), bouton Annuler.
+
 ## 0.2.7 - 2026-12-27
 
 **English**

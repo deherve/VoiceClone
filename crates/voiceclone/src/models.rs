@@ -27,13 +27,26 @@ pub const ZONOS: &[(&str, &str, &str, u32, bool)] = &[
     ("zonos/ssl-teacher.gguf", "Zonos 3-Mini · clonage de référence (2/2, facultatif)", "Zonos 3-Mini · reference cloning (2/2, optional)", 1549, false),
 ];
 
+/// Modeles Pocket TTS (Kyutai, licence CC-BY 4.0 ; conversion GGUF de Serveurperso), dans `<modeles>\pocket\`. Un modele et ses
+/// voix par langue. (identifiant `pocket/<fichier>`, libelle fr, libelle en, taille en Mo)
+pub const POCKET_REPO: &str = "https://huggingface.co/Serveurperso/pocket-tts-GGUF/resolve/main/";
+pub const POCKET: &[(&str, &str, &str, u32)] = &[
+    ("pocket/pocket-tts-french-Q8_0.gguf", "Pocket TTS · français · modèle", "Pocket TTS · French · model", 138),
+    ("pocket/pocket-tts-french-voices.gguf", "Pocket TTS · français · voix prédéfinies", "Pocket TTS · French · built-in voices", 170),
+    ("pocket/pocket-tts-english_2026-09-Q8_0.gguf", "Pocket TTS · anglais · modèle", "Pocket TTS · English · model", 138),
+    ("pocket/pocket-tts-english_2026-09-voices.gguf", "Pocket TTS · anglais · voix prédéfinies", "Pocket TTS · English · built-in voices", 170),
+];
+
 /// Seuls les noms du catalogue sont acceptes : pas de chemin libre venant de l'interface.
 pub fn is_known(file: &str) -> bool {
-    CATALOG.iter().any(|m| m.0 == file) || ZONOS.iter().any(|m| m.0 == file)
+    CATALOG.iter().any(|m| m.0 == file) || ZONOS.iter().any(|m| m.0 == file) || POCKET.iter().any(|m| m.0 == file)
 }
 
 /// Adresse de telechargement d'un modele du catalogue.
 pub fn url(file: &str) -> Option<String> {
+    if let Some(f) = file.strip_prefix("pocket/") {
+        return is_known(file).then(|| format!("{POCKET_REPO}{f}"));
+    }
     match file.strip_prefix("zonos/") {
         Some(f) if is_known(file) => Some(format!("{ZONOS_REPO}{f}")),
         None if is_known(file) => Some(format!("{REPO}{file}")),

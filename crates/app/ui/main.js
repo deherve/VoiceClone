@@ -1014,12 +1014,13 @@ function fillTriOptions() {
 async function pickEngine() {
   const [z, m] = await Promise.all([invoke('engine_settings'), invoke('models')]);
   const short = (l) => l.split(' (')[0];
-  const opts = m.models.filter((x) => x.downloaded && !x.codec && x.engine !== 'zonos').map((x) => el('option', { value: `qwen:${x.file}`, textContent: short(x.label) }));
+  const opts = m.models.filter((x) => x.downloaded && !x.codec && !x.engine).map((x) => el('option', { value: `qwen:${x.file}`, textContent: short(x.label) }));
   if (z.available && z.files.filter((f) => f.core).every((f) => f.present)) opts.push(el('option', { value: 'zonos', textContent: 'Zonos 3-Mini' }));
+  if (z.pocket_available && z.pocket_files.every((f) => f.present)) opts.push(el('option', { value: 'pocket', textContent: 'Pocket TTS' }));
   const sel = $('engine-pick');
   sel.replaceChildren(...opts);
   const active = m.models.find((x) => x.active);
-  sel.value = z.engine === 'zonos' ? 'zonos' : `qwen:${active?.file}`;
+  sel.value = z.engine === 'qwen' ? `qwen:${active?.file}` : z.engine;
   return z;
 }
 $('engine-pick').onchange = async () => {
@@ -1027,7 +1028,7 @@ $('engine-pick').onchange = async () => {
   const v = $('engine-pick').value;
   try {
     if (v.startsWith('qwen:')) await invoke('set_model', { file: v.slice(5) });
-    await invoke('set_engine_settings', { engine: v.startsWith('qwen:') ? 'qwen' : 'zonos', passes: z.passes, reference: z.reference, expressive: z.expressive });
+    await invoke('set_engine_settings', { engine: v.startsWith('qwen:') ? 'qwen' : v, passes: z.passes, reference: z.reference, expressive: z.expressive });
   }
   catch (e) { fail($('status') ?? $('z-status'), e); }
   await pickEngine(); await loadZonos(); await loadModels().catch(() => {});
@@ -1128,7 +1129,7 @@ const progress = {}; // fichier -> { done, total } pendant un telechargement
 
 // Premier lancement : sans modele de voix telecharge, la generation echouerait ; on guide vers Parametres > Modeles.
 function checkSetup(m, z) {
-  const ready = z.engine === 'zonos' || (m.models.some((x) => x.downloaded && !x.codec && x.engine !== 'zonos') && m.models.some((x) => x.downloaded && x.codec));
+  const ready = z.engine !== 'qwen' || (m.models.some((x) => x.downloaded && !x.codec && !x.engine) && m.models.some((x) => x.downloaded && x.codec));
   $('setup').hidden = ready;
 }
 $('setup-go').onclick = () => { show('settings'); selectTab('models'); };
@@ -1171,8 +1172,38 @@ async function loadModels() {
     }
     return [row];
   })();
-  const qwen = m.models.filter((x) => x.engine !== 'zonos');
+  const prow = (() => {
+    const ok = z.pocket_available && z.pocket_files.every((f) => f.present);
+    const mb = z.pocket_files.reduce((a, f) => a + f.size_mb, 0);
+    const state = ok ? t(z.engine === 'pocket' ? 'models.state_active' : 'models.state_installed') : t('models.state_missing');
+    const row = el('li', { className: `model${z.engine === 'pocket' ? ' active' : ''}` }, el('div', { className: 'grow' }, el('strong', { textContent: 'Pocket TTS (Kyutai · CC-BY 4.0)' }),
+      el('span', { className: 'meta', textContent: `${size(mb)} · ${z.pocket_available ? state : t('pocket.absent')} · ${t('pocket.desc')}` })));
+    const missing = z.pocket_files.filter((f) => !f.present), busy = m.models.some((x) => x.engine === 'pocket' && x.downloading);
+    if (z.pocket_available && missing.length && !busy) {
+      const b = el('button', { type: 'button', textContent: t('models.download', { size: size(missing.reduce((a, f) => a + f.size_mb, 0)) }) });
+      b.onclick = async () => {
+        for (const f of missing) {
+          progress[f.file] = { done: 0, total: 0 };
+          say(st, t('models.downloading', { label: f.file }));
+          loadModels().catch(() => {});
+          const r = await invoke('download_model', { file: f.file }).then(() => true, (e) => { fail(st, e); return false; });
+          delete progress[f.file];
+          if (!r) break;
+        }
+        await loadModels().catch((e) => fail(st, e));
+      };
+      row.append(b);
+    }
+    if (ok && z.engine !== 'pocket') {
+      const b = el('button', { type: 'button', textContent: t('models.use') });
+      b.onclick = () => invoke('set_engine_settings', { engine: 'pocket', passes: z.passes, reference: z.reference, expressive: z.expressive }).then(() => Promise.all([pickEngine(), loadModels()])).catch((e) => fail(st, e));
+      row.append(b);
+    }
+    return [row];
+  })();
+  const qwen = m.models.filter((x) => !x.engine);
   const zfiles = m.models.filter((x) => x.engine === 'zonos');
+  const pfiles = m.models.filter((x) => x.engine === 'pocket');
   const buildRow = (x) => {
     x = { ...x, active: x.active && z.engine === 'qwen' };
     const state = [x.downloaded ? t(x.active ? 'models.state_active' : 'models.state_installed') : t('models.state_missing'), x.loaded ? t('models.state_loaded') : ''].filter(Boolean).join(' · ');
@@ -1203,7 +1234,7 @@ async function loadModels() {
         await loadModels();
       });
     } else {
-      if (!x.codec && !x.active && x.engine !== 'zonos') act(t('models.use'), async () => { await invoke('set_model', { file: x.file }); await invoke('set_engine_settings', { engine: 'qwen', passes: z.passes, reference: z.reference, expressive: z.expressive }); await pickEngine(); await loadModels(); say(st, t('models.use_done', { label: x.label })); });
+      if (!x.codec && !x.active && !x.engine) act(t('models.use'), async () => { await invoke('set_model', { file: x.file }); await invoke('set_engine_settings', { engine: 'qwen', passes: z.passes, reference: z.reference, expressive: z.expressive }); await pickEngine(); await loadModels(); say(st, t('models.use_done', { label: x.label })); });
       act(t('common.delete'), async () => {
         if (!(await ask(t('models.delete_confirm', { label: x.label, size: size(x.size_mb) })))) return;
         await invoke('delete_model', { file: x.file });
@@ -1213,7 +1244,7 @@ async function loadModels() {
     }
     return row;
   };
-  $('model-list').replaceChildren(...qwen.map(buildRow), ...zrows, ...zfiles.map(buildRow));
+  $('model-list').replaceChildren(...qwen.map(buildRow), ...zrows, ...zfiles.map(buildRow), ...prow, ...pfiles.map(buildRow));
   pickEngine().catch(() => {});
   $('unload').onclick = () => invoke('unload_model').then(() => Promise.all([loadModels(), loadGpu()])).then(() => say($('models-status'), t('mem.unloaded')), (e) => fail($('models-status'), e));
 }
@@ -1276,7 +1307,7 @@ function loadSettings() {
   loadZonos().catch((e) => fail($('z-status'), e));
   $('z-save').onclick = async () => {
     try {
-      await invoke('set_engine_settings', { engine: $('engine-pick').value.startsWith('qwen:') ? 'qwen' : 'zonos', passes: Number($('z-passes').value), reference: $('z-ref').checked, expressive: $('z-expr').checked });
+      await invoke('set_engine_settings', { engine: $('engine-pick').value.startsWith('qwen:') ? 'qwen' : $('engine-pick').value, passes: Number($('z-passes').value), reference: $('z-ref').checked, expressive: $('z-expr').checked });
       await loadZonos(); await pickEngine(); await loadModels(); say($('z-status'), 'OK');
     } catch (e) { fail($('z-status'), e); }
   };

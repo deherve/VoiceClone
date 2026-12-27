@@ -6,6 +6,20 @@ Each release on GitHub carries the notes of its section below (English, then Fre
 Les versions avancent de 0.0.1 ; après le chiffre 9 on passe à la dizaine suivante : 0.1.8 → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0.
 Chaque release GitHub reprend les notes de sa section ci-dessous (anglais, puis français).
 
+## 0.2.9 - 2026-12-27
+
+**English**
+- **New engine: Pocket TTS** (Kyutai, CC-BY 4.0; GGUF port by Serveurperso). Settings > Models > Pocket TTS downloads a French and an English model (616 MB in all), then pick it in the list above the text. Small (about 100 M parameters), it runs on the processor (about 8 times faster than real time here, no video memory used) and clones a voice from a few seconds of audio. One local server per language, started on demand. Measured on this PC: 2 to 4 % word errors in French and English.
+- The server (`pocket` folder, about 3 MB) is built by `build-pocket.cmd` (pinned commit) and shipped in the archive with its licences.
+- A language Pocket TTS does not have (anything but French and English for now) is read with English, with a warning.
+- Considered and not added: OmniVoice (good quality, but its weights are CC-BY-NC, non-commercial), Chatterbox multilingual (GGUF only through an unmerged llama.cpp branch), MOSS-TTS (5 to 17 GB, restricted access), Fish S2 Pro (research licence).
+
+**Français**
+- **Nouveau moteur : Pocket TTS** (Kyutai, CC-BY 4.0 ; portage GGUF de Serveurperso). Paramètres > Modèles > Pocket TTS télécharge un modèle français et un modèle anglais (616 Mo en tout), puis on le choisit dans la liste au-dessus du texte. Petit (environ 100 M de paramètres), il tourne sur le processeur (environ 8 fois plus vite que le temps réel ici, aucune mémoire vidéo) et clone une voix à partir de quelques secondes d'audio. Un serveur local par langue, lancé à la demande. Mesuré sur ce PC : 2 à 4 % d'erreurs de mots en français et en anglais.
+- Le serveur (dossier `pocket`, environ 3 Mo) est compilé par `build-pocket.cmd` (commit figé) et livré dans l'archive avec ses licences.
+- Une langue absente de Pocket TTS (tout sauf le français et l'anglais pour l'instant) est lue avec l'anglais, avec un avertissement.
+- Étudiés et non ajoutés : OmniVoice (bonne qualité, mais poids CC-BY-NC, non commercial), Chatterbox multilingue (GGUF seulement via une branche llama.cpp non fusionnée), MOSS-TTS (5 à 17 Go, accès restreint), Fish S2 Pro (licence de recherche).
+
 ## 0.2.8 - 2026-12-27
 
 **English**

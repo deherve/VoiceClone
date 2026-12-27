@@ -51,6 +51,7 @@ Local voice cloning and audio generation, driven from a window or from Claude Co
 - No installation: unzip anywhere and run. The Visual C++ runtimes and the Vulkan loader are included.
 - First launch: Settings > Models: download the synthesis model (about 2 GB) and the audio codec (about 0.3 GB).
 - Optional second engine, Zonos 3-Mini (folder "zonos"): Settings > Models > Zonos 3-Mini downloads its models (about 3.4 GB, plus 5.6 GB for reference cloning); then pick it in the list above the text.
+- Optional third engine, Pocket TTS (folder "pocket", Kyutai, CC-BY 4.0): Settings > Models > Pocket TTS downloads a French and an English model (about 0.6 GB); small, runs on the processor, clones a voice from a few seconds of audio.
 - Needs Windows 10/11 64-bit and the Microsoft Edge WebView2 runtime (already part of Windows 11 and up-to-date Windows 10). A graphics driver with Vulkan (AMD, NVIDIA, Intel) speeds things up; without one the processor is used, about 4 times slower.
 - Optional downloads from Settings: Whisper (word check and transcription, about 0.2 GB; Zonos needs it to verify words) and the writing assistant (about 2.4 GB).
 - Portable mode: create an empty file named "portable" next to the program; your data then stay in the "data" folder instead of %APPDATA%\VoiceClone.
@@ -66,6 +67,7 @@ Clonage de voix et generation d'audio en local, depuis une fenetre ou depuis Cla
 - Aucune installation : decompressez n'importe ou et lancez. Les runtimes Visual C++ et le loader Vulkan sont inclus.
 - Premier lancement : Parametres > Modeles : telechargez le modele de synthese (environ 2 Go) et le codec audio (environ 0,3 Go).
 - Second moteur facultatif, Zonos 3-Mini (dossier "zonos") : Parametres > Modeles > Zonos 3-Mini telecharge ses modeles (environ 3,4 Go, plus 5,6 Go pour le clonage de reference) ; choisissez-le ensuite dans la liste au-dessus du texte.
+- Troisieme moteur facultatif, Pocket TTS (dossier "pocket", Kyutai, CC-BY 4.0) : Parametres > Modeles > Pocket TTS telecharge un modele francais et un modele anglais (environ 0,6 Go) ; leger, tourne sur le processeur, clone une voix a partir de quelques secondes d'audio.
 - Necessite Windows 10/11 64 bits et le runtime Microsoft Edge WebView2 (deja present sur Windows 11 et Windows 10 a jour). Un pilote graphique avec Vulkan (AMD, NVIDIA, Intel) accelere le calcul ; sans lui, le processeur est utilise, environ 4 fois plus lent.
 - Telechargements facultatifs dans Parametres : Whisper (verification des mots et transcription, environ 0,2 Go ; Zonos en a besoin pour verifier les mots) et l'assistant d'ecriture (environ 2,4 Go).
 - Mode portable : creez un fichier vide nomme "portable" a cote du programme ; vos donnees restent alors dans le dossier "data" au lieu de %APPDATA%\VoiceClone.
@@ -112,6 +114,13 @@ function Assemble([string]$name, [string[]]$exes) {
     Move-Item "$dir\zonos\zonos3-LICENSE.txt", "$dir\zonos\zonos3-NOTICE.txt" "$dir\licences"
     & "$root\scripts\check-deps.ps1" -Dir "$dir\zonos" | Out-Host
     if ($LASTEXITCODE) { throw "$name : des DLL manquent dans le dossier zonos." }
+    # Moteur Pocket TTS (serveur compile par build-pocket.cmd, processeur seulement) : dossier a part, avec ses DLL ggml.
+    if (-not (Test-Path "$root\release-assets\pocket\pocket-tts-server.exe")) { throw 'Serveur Pocket TTS absent : lancer build-pocket.cmd.' }
+    Copy-Item "$root\release-assets\pocket" "$dir\pocket" -Recurse
+    Copy-Item $runtimes "$dir\pocket"
+    Move-Item "$dir\pocket\pocket-LICENSE.txt", "$dir\pocket\pocket-ggml-LICENSE.txt", "$dir\pocket\pocket-NOTICE.txt" "$dir\licences"
+    & "$root\scripts\check-deps.ps1" -Dir "$dir\pocket" | Out-Host
+    if ($LASTEXITCODE) { throw "$name : des DLL manquent dans le dossier pocket." }
     Set-Content "$dir\README.txt" $readme -Encoding UTF8
     & "$root\scripts\check-deps.ps1" -Dir $dir | Out-Host
     if ($LASTEXITCODE) { throw "$name : des DLL manquent, l'archive ne serait pas autonome." }

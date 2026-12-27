@@ -19,6 +19,7 @@ pub mod transcribe;
 pub mod writer;
 pub mod update;
 pub mod voices;
+pub mod pocket;
 pub mod zonos;
 
 use engine::{Engine, Voice};
@@ -120,6 +121,7 @@ pub struct App {
     models_override: Option<PathBuf>,
     voices_cache: OnceLock<PathBuf>, // dossier Voix : la sonde d'ecriture n'est faite qu'une fois
     zonos: Mutex<Option<zonos::Server>>, // serveur Zonos 3 (lance a la demande)
+    pocket: Mutex<HashMap<&'static str, pocket::Server>>, // serveurs Pocket TTS, un par langue (lances a la demande)
     speak_cancel: AtomicBool,            // demande d'annulation de la generation en cours
 }
 
@@ -181,6 +183,7 @@ impl App {
             models_override: std::env::var_os("VOICECLONE_MODELS").map(PathBuf::from),
             voices_cache: OnceLock::new(),
             zonos: Mutex::new(None),
+            pocket: Mutex::new(HashMap::new()),
             speak_cancel: AtomicBool::new(false),
         };
         app.seed_bundled_voices(); // la voix de Zen livree avec l'archive, au premier lancement
@@ -279,12 +282,16 @@ impl App {
             json!({"file": file, "label": if i18n::is_en() { label_en } else { label_fr }, "size_mb": mb, "codec": false, "engine": "zonos", "core": core,
                 "downloaded": dir.join(file).exists(), "downloading": downloading.contains_key(file), "active": false, "loaded": false})
         });
-        json!({"models": list.into_iter().chain(zlist).collect::<Vec<_>>(), "dir": dir, "loaded": loaded.is_some(), "source": models::REPO})
+        let plist = models::POCKET.iter().map(|&(file, label_fr, label_en, mb)| {
+            json!({"file": file, "label": if i18n::is_en() { label_en } else { label_fr }, "size_mb": mb, "codec": false, "engine": "pocket", "core": true,
+                "downloaded": dir.join(file).exists(), "downloading": downloading.contains_key(file), "active": false, "loaded": false})
+        });
+        json!({"models": list.into_iter().chain(zlist).chain(plist).collect::<Vec<_>>(), "dir": dir, "loaded": loaded.is_some(), "source": models::REPO})
     }
 
     /// Le prochain `speak` chargera ce modele a la place de l'ancien.
     pub fn set_talker(&self, file: &str) -> R<()> {
-        if !models::is_known(file) || file == models::CODEC || file.starts_with("zonos/") {
+        if !models::is_known(file) || file == models::CODEC || file.starts_with("zonos/") || file.starts_with("pocket/") {
             return Err(tr!("modèle inconnu : {}", "unknown model: {}", file));
         }
         if !self.models_dir().join(file).exists() {
@@ -329,6 +336,7 @@ impl App {
     pub fn unload(&self) -> R<()> {
         let mut rt = self.try_rt().map_err(|_| busy())?;
         self.stop_zonos()?;
+        self.stop_pocket()?;
         rt.voices.clear();
         rt.engine = None;
         rt.device = None;
@@ -345,6 +353,21 @@ impl App {
             Err(TryLockError::WouldBlock) => return Err(busy()),
         }
         Ok(())
+    }
+
+    /// Arrete les serveurs Pocket TTS (meme principe que `stop_zonos`).
+    fn stop_pocket(&self) -> R<()> {
+        match self.pocket.try_lock() {
+            Ok(mut p) => p.clear(),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().clear(),
+            Err(TryLockError::WouldBlock) => return Err(busy()),
+        }
+        Ok(())
+    }
+
+    /// Pocket TTS est le moteur choisi.
+    fn pocket_on(&self) -> bool {
+        self.store.lock().unwrap().setting("engine").as_deref() == Some("pocket")
     }
 
     /// Moteur de synthese choisi : `Some` si Zonos 3 est actif.
@@ -366,7 +389,10 @@ impl App {
         let st = self.store.lock().unwrap();
         let dir = self.models_dir();
         let files: Vec<Value> = models::ZONOS.iter().map(|&(f, _, _, mb, core)| json!({"file": f, "size_mb": mb, "core": core, "present": dir.join(f).is_file()})).collect();
-        json!({"engine": if c.is_some() { "zonos" } else { "qwen" }, "available": zonos::home().is_some(), "files": files,
+        let pfiles: Vec<Value> = models::POCKET.iter().map(|&(f, _, _, mb)| json!({"file": f, "size_mb": mb, "present": dir.join(f).is_file()})).collect();
+        let engine = if c.is_some() { "zonos" } else if st.setting("engine").as_deref() == Some("pocket") { "pocket" } else { "qwen" };
+        json!({"engine": engine, "pocket_available": pocket::home().is_some(), "pocket_files": pfiles,
+               "available": zonos::home().is_some(), "files": files,
                "home": zonos::home().map(|h| h.to_string_lossy().into_owned()),
                "passes": c.as_ref().map_or_else(|| st.setting("z_passes").and_then(|v| v.parse().ok()).unwrap_or(d.passes), |c| c.passes),
                "reference": c.as_ref().map_or_else(|| st.setting("z_ref").map_or(d.reference, |v| v == "1"), |c| c.reference),
@@ -374,8 +400,14 @@ impl App {
     }
 
     pub fn set_engine_settings(&self, engine: &str, passes: u32, reference: bool, expressive: bool) -> R<()> {
-        if engine != "qwen" && engine != "zonos" {
+        if engine != "qwen" && engine != "zonos" && engine != "pocket" {
             return Err(tr!("moteur inconnu", "unknown engine"));
+        }
+        if engine == "pocket" && pocket::home().is_none() {
+            return Err(tr!("le moteur Pocket TTS (dossier « pocket » à côté du programme) est absent", "the Pocket TTS engine (\"pocket\" folder next to the program) is missing"));
+        }
+        if engine == "pocket" && !models::POCKET.iter().all(|m| self.models_dir().join(m.0).is_file()) {
+            return Err(tr!("téléchargez d'abord les modèles Pocket TTS (Paramètres > Modèles)", "download the Pocket TTS models first (Settings > Models)"));
         }
         if engine == "zonos" && zonos::home().is_none() {
             return Err(tr!("le moteur Zonos 3 (dossier « zonos » à côté du programme) est absent", "the Zonos 3 engine (\"zonos\" folder next to the program) is missing"));
@@ -467,6 +499,9 @@ impl App {
     /// Prechauffe le moteur (modele en memoire video, ou serveur Zonos lance) pour que la prochaine generation ne l'attende pas.
     /// Sans effet si une generation est en cours ou si le modele manque ; les erreurs sont ignorees (speak les dira).
     pub fn preload(&self) {
+        if self.pocket_on() {
+            return; // Pocket TTS demarre en moins d'une seconde, par langue, au premier morceau : rien a prechauffer
+        }
         if self.zonos_config().is_some() {
             // Verrou pris = une generation (ou un autre prechauffage) est deja en cours : rien a faire.
             let Ok(mut zs) = self.zonos.try_lock() else { return };
@@ -530,6 +565,9 @@ impl App {
         let mut rt = self.try_rt().map_err(|_| busy())?;
         if file.starts_with("zonos/") {
             self.stop_zonos()?; // le serveur garde les fichiers ouverts
+        }
+        if file.starts_with("pocket/") {
+            self.stop_pocket()?;
         }
         if rt.engine.as_ref().is_some_and(|(f, _)| f == file || file == models::CODEC) {
             rt.voices.clear();
@@ -951,11 +989,75 @@ impl App {
         let mut pcm = Vec::new();
         let mut warnings: Vec<String> = vec![];
         let mut timeline: Vec<export::Cue> = vec![];
-        let zonos_cfg = self.zonos_config();
+        let pocket_on = self.pocket_on();
+        let zonos_cfg = if pocket_on { None } else { self.zonos_config() };
         let jobs: Vec<usize> = steps.iter().enumerate().filter_map(|(k, s)| matches!(s, Step::Say(..)).then_some(k)).collect();
         let pieces: Vec<std::sync::Mutex<Option<R<Vec<f32>>>>> = steps.iter().map(|_| std::sync::Mutex::new(None)).collect();
         {
-          if let Some(zcfg) = &zonos_cfg {
+          if pocket_on {
+            let home = pocket::home().ok_or_else(|| tr!("Pocket TTS n'est pas installé", "Pocket TTS is not installed"))?;
+            let mut servers = self.pocket.lock().unwrap_or_else(PoisonError::into_inner);
+            self.speak_cancel.store(false, Ordering::Relaxed);
+            // Une signature par voix : change si les echantillons changent, donc la voix est alors reenregistree.
+            let mut names: Vec<String> = vec![];
+            let mut wavs: Vec<Vec<u8>> = vec![];
+            for (vp, samples) in &cast {
+                let mut reference = Vec::new();
+                for s in samples {
+                    if reference.len() >= 30 * audio::SR as usize {
+                        break;
+                    }
+                    reference.extend(audio::read_wav_24k(Path::new(&s.audio))?);
+                    reference.resize(reference.len() + audio::SR as usize * 3 / 10, 0.0);
+                }
+                reference.truncate(30 * audio::SR as usize);
+                let mut wav = std::io::Cursor::new(Vec::new());
+                {
+                    let spec = hound::WavSpec { channels: 1, sample_rate: audio::SR, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+                    let mut w = hound::WavWriter::new(&mut wav, spec).map_err(e)?;
+                    for x in &reference {
+                        w.write_sample((x.clamp(-1.0, 1.0) * 32767.0) as i16).map_err(e)?;
+                    }
+                    w.finalize().map_err(e)?;
+                }
+                let sig = samples.iter().map(|s| s.id.to_string()).collect::<Vec<_>>().join("-");
+                names.push(format!("vc{}-{}", vp.id, sig));
+                wavs.push(wav.into_inner());
+            }
+            let mut unsupported = false;
+            for &k in &jobs {
+                if self.speak_cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                let Step::Say(i, chunk, _) = &steps[k] else { continue };
+                let code = lang_code(lang.as_deref().unwrap_or(&cast[*i].0.language));
+                let (key, pack) = pocket::PACKS.iter().copied().find(|p| p.0 == code).unwrap_or_else(|| {
+                    unsupported = true; // langue sans modele Pocket TTS : lue avec le modele anglais
+                    pocket::PACKS.iter().copied().find(|p| p.0 == "en").unwrap()
+                });
+                if servers.get_mut(key).map_or(true, |s| !s.alive()) {
+                    servers.remove(key);
+                    servers.insert(key, pocket::Server::start(&home, &self.models_dir(), pack, &self.dir.join(format!("pocket-server-{key}.log")))?);
+                }
+                let srv = servers.get_mut(key).unwrap();
+                let res = srv.register(&names[*i], &wavs[*i]).and_then(|_| srv.speak(&names[*i], chunk, seed));
+                match res {
+                    Ok(mut pcm) => {
+                        audio::trim_silence(&mut pcm, 50);
+                        *pieces[k].lock().unwrap() = Some(Ok(pcm));
+                    }
+                    Err(m) => {
+                        if !m.starts_with("Pocket TTS HTTP 4") {
+                            servers.remove(key); // plantage ou erreur serveur : relance a la prochaine generation
+                        }
+                        return Err(m);
+                    }
+                }
+            }
+            if unsupported {
+                warnings.push(tr!("langue non gérée par Pocket TTS (français et anglais) : lue avec l'anglais (choisissez Qwen3-TTS pour cette voix)", "language not supported by Pocket TTS (French and English): read as English (pick Qwen3-TTS for this voice)"));
+            }
+          } else if let Some(zcfg) = &zonos_cfg {
             {
                 // Zonos et Qwen ne partagent pas la memoire video : on libere Qwen.
                 let mut rt = self.rt.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1148,7 +1250,9 @@ impl App {
                 self.store.lock().unwrap().set_multi(id)?;
             }
             self.store.lock().unwrap().set_timeline(id, &export::to_json(&timeline))?;
-            let label = if zonos_cfg.is_some() {
+            let label = if pocket_on {
+                "Pocket TTS".to_string()
+            } else if zonos_cfg.is_some() {
                 "Zonos 3".to_string()
             } else {
                 let talker = self.talker(); // hors du verrou de la base (talker() le prend aussi)
@@ -1221,6 +1325,29 @@ fn lang_name(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pocket TTS de bout en bout : VOICECLONE_POCKET = dossier du serveur, VOICECLONE_POCKET_TEST = dossier qui contient
+    /// `pocket/` (4 fichiers GGUF) et `ref.wav` (voix de reference). Dit une phrase en francais puis une en anglais.
+    #[test]
+    #[ignore = "demande le serveur et les modeles Pocket TTS"]
+    fn pocket_speaks_french_and_english() {
+        let Ok(models) = std::env::var("VOICECLONE_POCKET_TEST").map(PathBuf::from) else { return };
+        let dir = std::env::temp_dir().join(format!("voiceclone-pocket-{}", std::process::id()));
+        let app = App::open(dir.clone()).unwrap().with_models_dir(models.clone());
+        let id = app.create_profile("Test", "French").unwrap();
+        app.add_sample(id, &audio::read_wav_24k(&models.join("ref.wav")).unwrap()).unwrap();
+        app.set_engine_settings("pocket", 4, false, true).unwrap();
+        let fr = app.speak("Bonjour, ceci est un test de Pocket TTS.", Some("Test"), None, Some(7), None, false).unwrap();
+        let en = app.speak("Hello, this is a test of Pocket TTS.", Some("Test"), Some("English"), Some(7), None, false).unwrap();
+        for g in [&fr, &en] {
+            assert!(g["duration_sec"].as_f64().unwrap_or(0.0) > 1.5, "{g}");
+        }
+        // Un second appel reutilise le serveur deja lance, et la generation est rangee sous « Pocket TTS ».
+        assert_eq!(app.store.lock().unwrap().list_generations(10).unwrap()[0]["engine"], "Pocket TTS");
+        app.unload().unwrap();
+        drop(app);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     /// Avec les vrais modeles : un peripherique enregistre mais absent (carte retiree, ou CUDA sur une machine AMD)
     /// ne doit pas empecher de generer, le moteur se rabat sur le meilleur peripherique et explique pourquoi.

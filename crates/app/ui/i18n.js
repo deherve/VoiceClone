@@ -84,6 +84,10 @@ const I18N = {
     'dur.sec': '{n} s', 'dur.min': '{n} min', 'dur.hour': '{h} h {m} min',
     'compose.no_voice': 'Aucune voix sélectionnée',
     'compose.generating': 'Génération en cours… Le premier appel charge le modèle, il est plus long.',
+    'compose.cancel': 'Annuler',
+    'setup.need': "Aucun modèle de voix n'est installé : téléchargez-le (environ 2,3 Go) pour pouvoir générer.",
+    'setup.go': 'Télécharger les modèles',
+    'sample.too_big': 'Fichier trop volumineux (100 Mo au plus) : découpez-le ou gardez seulement un passage de quelques secondes.',
     'compose.done': "{dur} d'audio générées en {s} s.",
 
     // Generations
@@ -297,6 +301,10 @@ Modèle et codec téléchargés (VoiceClone, Paramètres, Modèles) ; la voix do
     'dur.sec': '{n} s', 'dur.min': '{n} min', 'dur.hour': '{h} h {m} min',
     'compose.no_voice': 'No voice selected',
     'compose.generating': 'Generating… The first call loads the model, so it takes longer.',
+    'compose.cancel': 'Cancel',
+    'setup.need': 'No voice model is installed: download it (about 2.3 GB) to be able to generate.',
+    'setup.go': 'Download the models',
+    'sample.too_big': 'File too large (100 MB at most): trim it or keep only a few seconds.',
     'compose.done': '{dur} of audio generated in {s} s.',
 
     'gen.title': 'Generations', 'gen.count_one': '{n} audio', 'gen.count_other': '{n} audios',

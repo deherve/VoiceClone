@@ -17,6 +17,10 @@ pub fn bundled_dir() -> Option<PathBuf> {
 
 /// Sous-dossiers de `src`, tries (un par voix).
 fn voice_folders(src: &Path) -> R<Vec<PathBuf>> {
+    // Le dossier d'une seule voix (il contient voice.json) est accepte tel quel, en plus du dossier parent.
+    if src.join("voice.json").is_file() {
+        return Ok(vec![src.to_path_buf()]);
+    }
     let mut folders: Vec<PathBuf> = fs::read_dir(src).map_err(e)?.flatten().map(|d| d.path()).filter(|p| p.is_dir()).collect();
     folders.sort();
     Ok(folders)
@@ -27,8 +31,10 @@ fn voice_folders(src: &Path) -> R<Vec<PathBuf>> {
 pub fn folder_name(name: &str) -> String {
     let mut s: String = name.trim().chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     s = s.trim_end_matches(['.', ' ']).to_string();
-    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&s.to_uppercase().as_str())
-        || (s.len() == 4 && (s.to_uppercase().starts_with("COM") || s.to_uppercase().starts_with("LPT")) && s.as_bytes()[3].is_ascii_digit());
+    // Windows reserve aussi « NUL.txt » : on teste ce qui precede le premier point.
+    let head = s.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&head.as_str())
+        || (head.len() == 4 && (head.starts_with("COM") || head.starts_with("LPT")) && head.as_bytes()[3].is_ascii_digit());
     if s.is_empty() || reserved {
         s.insert(0, '_');
     }
@@ -75,7 +81,8 @@ impl App {
         self.export_into(&self.voices_dir(), name)
     }
 
-    fn export_into(&self, base_dir: &Path, name: &str) -> R<PathBuf> {
+    /// Exporte la voix dans `<base_dir>\<Nom>\` (jamais directement dans `base_dir` : deux voix s'ecraseraient).
+    pub fn export_into(&self, base_dir: &Path, name: &str) -> R<PathBuf> {
         let real = self.store.lock().unwrap().find_profile(Some(name))?.name;
         // « a:b » et « a_b » donnent le meme nom de dossier : la seconde voix prend un suffixe au lieu d'ecraser la premiere.
         let (base, mut n) = (folder_name(&real), 2);
@@ -110,12 +117,20 @@ impl App {
             return Err(tr!("la voix « {} » n'a aucun échantillon", "voice \"{}\" has no sample", profile.name));
         }
         fs::create_dir_all(dir).map_err(e)?;
-        // Un export plus ancien de la meme voix (plus d'echantillons) ne doit pas laisser de fichiers en trop.
-        for f in fs::read_dir(dir).map_err(e)?.flatten() {
-            let n = f.file_name().to_string_lossy().to_string();
-            if n.starts_with("sample-") && (n.ends_with(".wav") || n.ends_with(".txt")) {
-                let _ = fs::remove_file(f.path());
+        // Un export plus ancien de la MEME voix (plus d'echantillons) ne doit pas laisser de fichiers en trop. Jamais
+        // dans un dossier qui n'est pas un export de cette voix : les fichiers de l'utilisateur ne sont pas touches.
+        match folder_voice_name(dir) {
+            Some(other) if other != profile.name => {
+                return Err(tr!("le dossier « {} » contient déjà la voix « {} »", "the folder \"{}\" already holds the voice \"{}\"", dir.display(), other));
             }
+            Some(_) => {
+                for f in fs::read_dir(dir).map_err(e)?.flatten() {
+                    if sample_number(&f.file_name().to_string_lossy()).is_some() {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+            }
+            None => {}
         }
         let info: Value = json!({"name": profile.name, "language": profile.language});
         fs::write(dir.join("voice.json"), serde_json::to_string_pretty(&info).map_err(e)?).map_err(e)?;
@@ -274,6 +289,31 @@ mod tests {
         a.delete_sample(s[1]["id"].as_i64().unwrap()).unwrap();
         a.export_voice("Zen", &src.join("Zen")).unwrap();
         assert_eq!(fs::read_dir(src.join("Zen")).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".wav")).count(), 1);
+        drop((a, b));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn export_into_never_mixes_voices_or_deletes_user_files() {
+        let base = std::env::temp_dir().join(format!("voiceclone-exportinto-{}", std::process::id()));
+        let tone: Vec<f32> = (0..48000).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect();
+        let a = App::open(base.join("a")).unwrap();
+        for n in ["Zen", "Marco"] {
+            let id = a.create_profile(n, "french").unwrap();
+            a.add_sample(id, &tone).unwrap();
+        }
+        let out = base.join("vox");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("sample-notes.txt"), "a moi").unwrap(); // fichier de l'utilisateur
+        let (z, m) = (a.export_into(&out, "Zen").unwrap(), a.export_into(&out, "Marco").unwrap());
+        assert_ne!(z, m, "un sous-dossier par voix");
+        assert!(out.join("sample-notes.txt").is_file() && z.join("sample-1.wav").is_file() && m.join("sample-1.wav").is_file());
+        // Un dossier qui contient deja une AUTRE voix est refuse, pas ecrase.
+        assert!(a.export_voice("Marco", &z).is_err());
+        // Le dossier d'une seule voix s'importe directement.
+        let b = App::open(base.join("b")).unwrap();
+        assert_eq!(b.import_voices_from(&z).unwrap(), vec!["Zen".to_string()]);
+        assert_eq!(folder_name("Nul.txt"), "_Nul.txt");
         drop((a, b));
         let _ = fs::remove_dir_all(base);
     }

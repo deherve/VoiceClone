@@ -48,10 +48,11 @@ VoiceClone $Version
 
 ENGLISH
 Local voice cloning and audio generation, driven from a window or from Claude Code (MCP).
-- No installation: unzip anywhere and run. The Visual C++ runtimes are included.
+- No installation: unzip anywhere and run. The Visual C++ runtimes and the Vulkan loader are included.
 - First launch: Settings > Models: download the synthesis model (about 2 GB) and the audio codec (about 0.3 GB).
 - Optional second engine, Zonos 3-Mini (folder "zonos"): Settings > Models > Zonos 3-Mini downloads its models (about 3.4 GB, plus 5.6 GB for reference cloning); then pick it in the list above the text.
-- Needs Windows 10/11 64-bit and a graphics driver with Vulkan (AMD, NVIDIA, Intel); without one the processor is used, about 4 times slower.
+- Needs Windows 10/11 64-bit and the Microsoft Edge WebView2 runtime (already part of Windows 11 and up-to-date Windows 10). A graphics driver with Vulkan (AMD, NVIDIA, Intel) speeds things up; without one the processor is used, about 4 times slower.
+- Optional downloads from Settings: Whisper (word check and transcription, about 0.2 GB; Zonos needs it to verify words) and the writing assistant (about 2.4 GB).
 - Portable mode: create an empty file named "portable" next to the program; your data then stay in the "data" folder instead of %APPDATA%\VoiceClone.
 - MCP connector: http://127.0.0.1:17494/mcp  (tools: speak, list_profiles, list_generations)
 - Connect an AI or a script: Settings > "Connect an AI or a script" gives the MCP declaration, the command line and complete instructions to copy, with the real paths of this installation. voiceclone-server.exe (same folder) is the version without a window.
@@ -62,10 +63,11 @@ Local voice cloning and audio generation, driven from a window or from Claude Co
 
 FRANCAIS
 Clonage de voix et generation d'audio en local, depuis une fenetre ou depuis Claude Code (MCP).
-- Aucune installation : decompressez n'importe ou et lancez. Les runtimes Visual C++ sont inclus.
+- Aucune installation : decompressez n'importe ou et lancez. Les runtimes Visual C++ et le loader Vulkan sont inclus.
 - Premier lancement : Parametres > Modeles : telechargez le modele de synthese (environ 2 Go) et le codec audio (environ 0,3 Go).
 - Second moteur facultatif, Zonos 3-Mini (dossier "zonos") : Parametres > Modeles > Zonos 3-Mini telecharge ses modeles (environ 3,4 Go, plus 5,6 Go pour le clonage de reference) ; choisissez-le ensuite dans la liste au-dessus du texte.
-- Necessite Windows 10/11 64 bits et un pilote graphique avec Vulkan (AMD, NVIDIA, Intel) ; sans lui, le processeur est utilise, environ 4 fois plus lent.
+- Necessite Windows 10/11 64 bits et le runtime Microsoft Edge WebView2 (deja present sur Windows 11 et Windows 10 a jour). Un pilote graphique avec Vulkan (AMD, NVIDIA, Intel) accelere le calcul ; sans lui, le processeur est utilise, environ 4 fois plus lent.
+- Telechargements facultatifs dans Parametres : Whisper (verification des mots et transcription, environ 0,2 Go ; Zonos en a besoin pour verifier les mots) et l'assistant d'ecriture (environ 2,4 Go).
 - Mode portable : creez un fichier vide nomme "portable" a cote du programme ; vos donnees restent alors dans le dossier "data" au lieu de %APPDATA%\VoiceClone.
 - Connecteur MCP : http://127.0.0.1:17494/mcp  (outils : speak, list_profiles, list_generations)
 - Connecter une IA ou un script : Parametres > « Connecter une IA ou un script » donne la declaration MCP, la ligne de commande et des instructions completes a copier, avec les chemins reels de cette installation. voiceclone-server.exe (meme dossier) est la version sans fenetre.
@@ -74,6 +76,10 @@ Clonage de voix et generation d'audio en local, depuis une fenetre ou depuis Cla
 - Les audios generes sont enregistres dans le dossier "Audios" a cote du programme. L'archive contient une voix prete a l'emploi, « Zen » (dossier "Voix", importee au premier lancement).
 - Code source et mises a jour : https://github.com/deherve/VoiceClone  -  Soutenir : https://www.paypal.com/donate/?hosted_button_id=CASVBK5K77DHC
 "@
+
+# Loader Vulkan officiel (LunarG, signe) : VoiceClone.exe et zonos3-server.exe l'importent directement.
+& "$PSScriptRoot\fetch-vulkan-loader.ps1" | Out-Host
+if (-not (Test-Path "$root\release-assets\vulkan\vulkan-1.dll")) { throw 'vulkan-1.dll absent de release-assets\vulkan.' }
 
 # Seule voix livree : Zen (jamais dans le depot git). Exportee depuis les donnees locales si release-assets\Voix\Zen manque.
 $voices = "$root\release-assets\Voix"
@@ -92,6 +98,8 @@ function Assemble([string]$name, [string[]]$exes) {
     # DLL du moteur : memes familles que qwen-sys/build.rs (qwen, ggml, et cudart/cublas pour la variante CUDA).
     Get-ChildItem $rel -Filter *.dll | Where-Object { $_.Name -match '^(qwen|ggml|cudart|cublas)' } | Copy-Item -Destination $dir
     Copy-Item $runtimes $dir
+    Copy-Item "$root\release-assets\vulkan\vulkan-1.dll" $dir
+    Copy-Item "$root\release-assets\vulkan\VulkanRT-License.txt" "$dir\licences\vulkan-loader-LICENSE.txt"
     Copy-Item "$root\vendor\qwentts\LICENSE" "$dir\licences\qwentts.cpp-LICENSE.txt"
     Copy-Item "$root\vendor\qwentts\ggml\LICENSE" "$dir\licences\ggml-LICENSE.txt"
     Copy-Item $voices "$dir\Voix" -Recurse
@@ -100,6 +108,7 @@ function Assemble([string]$name, [string[]]$exes) {
     if (-not (Test-Path "$root\release-assets\zonos\zonos3-server.exe")) { throw 'Serveur Zonos 3 absent : lancer build-zonos.cmd.' }
     Copy-Item "$root\release-assets\zonos" "$dir\zonos" -Recurse
     Copy-Item $runtimes "$dir\zonos"
+    Copy-Item "$root\release-assets\vulkan\vulkan-1.dll" "$dir\zonos"
     Move-Item "$dir\zonos\zonos3-LICENSE.txt", "$dir\zonos\zonos3-NOTICE.txt" "$dir\licences"
     & "$root\scripts\check-deps.ps1" -Dir "$dir\zonos" | Out-Host
     if ($LASTEXITCODE) { throw "$name : des DLL manquent dans le dossier zonos." }

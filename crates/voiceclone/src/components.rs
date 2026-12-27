@@ -42,11 +42,27 @@ pub fn official_page(key: &str) -> Option<&'static str> {
     })
 }
 
-fn system32(file: &str) -> PathBuf {
+pub(crate) fn system32(file: &str) -> PathBuf {
     PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join(file)
 }
 
-fn exe_dir() -> Option<PathBuf> {
+/// Lance un programme tiers (whisper, llama) depuis son propre dossier, sans charger de DLL du dossier courant de
+/// l'utilisateur, et avec le dossier de VoiceClone en tete du PATH : les runtimes Visual C++ livres a cote de
+/// VoiceClone.exe y sont trouves meme si le programme tiers est installe ailleurs.
+pub(crate) fn tune_child(cmd: &mut Command, exe: &Path) {
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    if let Some(app) = exe_dir() {
+        let mut paths = vec![app];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
+pub(crate) fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
@@ -57,7 +73,7 @@ pub fn cuda_dir(data_dir: &Path) -> PathBuf {
 /// Noms des cartes graphiques (une seule interrogation de Windows par lancement).
 /// PowerShell sans fenetre de console (l'application n'a pas de console : elle apparaitrait un instant).
 fn powershell() -> Command {
-    let mut c = Command::new("powershell");
+    let mut c = Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"));
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
     c

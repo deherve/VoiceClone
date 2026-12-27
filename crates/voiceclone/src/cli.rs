@@ -132,6 +132,9 @@ pub fn file_stem(text: &str, enhanced: bool) -> String {
     let slug: String = text.chars().take(40).map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     let slug = slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
     let base = if slug.is_empty() { if crate::i18n::is_en() { "voice".to_string() } else { "voix".to_string() } } else { slug };
+    // « Nul.wav », « Con.wav », « Com1.wav » designent des peripheriques sous Windows : le fichier ne serait jamais ecrit.
+    let up = base.to_uppercase();
+    let base = if ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str()) || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.as_bytes()[3].is_ascii_digit()) { format!("{base}_") } else { base };
     if enhanced { format!("{base}-ameliore") } else { base }
 }
 

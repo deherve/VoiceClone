@@ -200,11 +200,11 @@ impl Store {
     }
 
     pub fn add_generation(&self, profile_id: i64, text: &str, audio_path: &str, duration: f64, seed: i64) -> R<i64> {
+        let sql = "INSERT INTO generations(profile_id,text,audio_path,duration,seed) VALUES(?1,?2,?3,?4,?5)";
+        // Voix supprimee pendant un long rendu : la cle etrangere refuse la ligne ; l'audio est garde, sans voix (NULL).
         self.0
-            .execute(
-                "INSERT INTO generations(profile_id,text,audio_path,duration,seed) VALUES(?1,?2,?3,?4,?5)",
-                params![profile_id, text, audio_path, duration, seed],
-            )
+            .execute(sql, params![profile_id, text, audio_path, duration, seed])
+            .or_else(|_| self.0.execute(sql, params![None::<i64>, text, audio_path, duration, seed]))
             .map_err(e)?;
         Ok(self.0.last_insert_rowid())
     }

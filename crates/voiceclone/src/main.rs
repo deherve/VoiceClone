@@ -119,10 +119,8 @@ fn run() -> R<()> {
             };
             let app = App::open(dir)?;
             let target = match args.get(3) {
-                Some(folder) => {
-                    app.export_voice(name, Path::new(folder))?;
-                    Path::new(folder).to_path_buf()
-                }
+                // Un sous-dossier par voix : exporter deux voix dans le meme dossier ne doit pas les melanger.
+                Some(folder) => app.export_into(Path::new(folder), name)?,
                 None => app.export_voice_to_folder(name)?, // dossier Voix du programme
             };
             println!("{}", tr!("voix « {} » exportée dans {}", "voice \"{}\" exported to {}", name, target.display()));

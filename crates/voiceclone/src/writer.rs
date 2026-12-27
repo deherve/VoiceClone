@@ -249,6 +249,21 @@ fn tail_of(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------- nettoyage de la reponse
+/// Retire la mise en forme Markdown (`*`, `` ` ``, `_`) sauf dans les balises [Nom] : « [Zen_2] » est un nom de voix.
+fn strip_markup(line: &str) -> String {
+    let mut depth = 0u32;
+    line.chars()
+        .filter(|&c| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            !(c == '*' || c == '`' || (c == '_' && depth == 0))
+        })
+        .collect()
+}
+
 /// Remet la reponse du modele au format attendu : pas de markdown ni d'indications entre parentheses ; « Nom : texte »
 /// devient « [Nom] texte » ; les balises inconnues disparaissent (le texte reste) ; seules les balises des voix et `[pause]` restent.
 pub fn clean_reply(raw: &str, voices: &[String], dialogue: bool) -> String {
@@ -260,9 +275,13 @@ pub fn clean_reply(raw: &str, voices: &[String], dialogue: bool) -> String {
         }
         text.replace_range(a..b + "</think>".len(), "");
     }
+    // Sortie coupee en pleine reflexion (pas de </think>) : tout ce qui suit <think> est de la reflexion, jamais du texte a lire.
+    if let Some(a) = text.find("<think>") {
+        text.truncate(a);
+    }
     let mut lines = vec![];
     for line in text.lines() {
-        let mut l = line.trim().replace(['*', '`', '_'], "");
+        let mut l = strip_markup(line.trim());
         l = l.trim_start_matches(['#', '>', '-', '•', ' ']).to_string();
         if dialogue {
             l = strip_parentheses(&l);
@@ -341,7 +360,8 @@ fn free_port() -> R<u16> {
 
 fn start(exe: &Path, model: &Path, gpu: bool) -> R<Server> {
     let port = free_port()?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(&exe);
+    crate::components::tune_child(&mut cmd, &exe);
     cmd.current_dir(exe.parent().unwrap_or(Path::new(".")))
         .arg("-m").arg(model)
         .args(["--host", "127.0.0.1", "--port"]).arg(port.to_string())
@@ -470,6 +490,13 @@ IMPORTANT: every line of speech must start with a speaker tag from the list, and
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_reply_keeps_underscored_voice_names_and_drops_unfinished_thinking() {
+        let voices = vec!["Zen_2".to_string(), "Marco".to_string()];
+        assert_eq!(clean_reply("[Zen_2] Salut *toi*", &voices, true), "[Zen_2] Salut toi");
+        assert_eq!(clean_reply("Bonjour <think>je reflechis", &voices, false), "Bonjour");
+    }
 
     fn v(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()

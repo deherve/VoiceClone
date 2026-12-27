@@ -47,6 +47,23 @@ fn dead_link(path: &Path) -> Option<PathBuf> {
     path.ancestors().find(|a| a.symlink_metadata().is_ok() && !a.exists()).map(Path::to_path_buf)
 }
 
+/// Espace libre (octets) du disque qui contient `dir`, ou `None` si inconnu.
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+    }
+    let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).chain(Some(0)).collect();
+    let mut free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
 /// Telecharge `url` vers `dest` en passant par `dest.part` ; reprend un `.part` existant.
 // shortcut: integrite verifiee par la taille seulement (HTTPS) ; comparer au sha256 publie par
 // Hugging Face si des fichiers corrompus apparaissent.
@@ -75,8 +92,23 @@ pub fn download(url: &str, dest: &Path, cancel: &AtomicBool, progress: &dyn Fn(u
         Err(x) => return Err(tr!("téléchargement impossible : {}", "download failed: {}", x)),
     };
     let resumed = resp.status() == 206;
+    // Un 206 doit reprendre exactement la ou le .part s'arrete (Content-Range : « bytes <debut>-<fin>/<total> »), sinon
+    // le fichier serait recolle de travers : on repart de zero.
+    if resumed && resp.header("Content-Range").and_then(|r| r.strip_prefix("bytes ")?.split('-').next()?.parse::<u64>().ok()) != Some(have) {
+        drop(resp);
+        fs::remove_file(&part).map_err(e)?;
+        return download(url, dest, cancel, progress);
+    }
     let mut done = if resumed { have } else { 0 };
-    let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).map_or(0, |n| n + done);
+    // Sans taille annoncee, un fichier tronque serait pris pour complet : refuse.
+    let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n + done)
+        .ok_or_else(|| tr!("le serveur n'annonce pas la taille du fichier : téléchargement refusé", "the server does not announce the file size: download refused"))?;
+    if let Some(free) = dest.parent().and_then(free_space) {
+        let need = total - done;
+        if free < need + (64 << 20) {
+            return Err(tr!("espace disque insuffisant : {} Mo libres, {} Mo nécessaires", "not enough disk space: {} MB free, {} MB needed", free >> 20, (need + (64 << 20)) >> 20));
+        }
+    }
     let mut out = fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part).map_err(e)?;
     let (mut reader, mut buf, mut reported) = (resp.into_reader(), vec![0u8; 1 << 16], done);
     progress(done, total);
@@ -88,6 +120,9 @@ pub fn download(url: &str, dest: &Path, cancel: &AtomicBool, progress: &dyn Fn(u
         if n == 0 {
             break;
         }
+        if done + n as u64 > total {
+            return Err(tr!("le serveur envoie plus que la taille annoncée : téléchargement arrêté", "the server sends more than the announced size: download stopped"));
+        }
         out.write_all(&buf[..n]).map_err(e)?;
         done += n as u64;
         if done - reported >= 1 << 20 {
@@ -96,7 +131,7 @@ pub fn download(url: &str, dest: &Path, cancel: &AtomicBool, progress: &dyn Fn(u
         }
     }
     drop(out);
-    if total > 0 && done != total {
+    if done != total {
         return Err(tr!("téléchargement incomplet ({} octets sur {}) : relancez pour reprendre", "incomplete download ({} of {} bytes): retry to resume", done, total));
     }
     fs::rename(&part, dest).map_err(e)

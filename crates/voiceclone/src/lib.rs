@@ -116,8 +116,42 @@ pub struct App {
     component_cancel: AtomicBool,
     // Dossier des audios imposé (VOICECLONE_AUDIOS, ou essais) ; sinon `Audios\` a cote du programme.
     audios_override: Option<PathBuf>,
+    // Dossier des modeles impose (VOICECLONE_MODELS, ou essais) ; sinon `<donnees>\models`.
+    models_override: Option<PathBuf>,
     voices_cache: OnceLock<PathBuf>, // dossier Voix : la sonde d'ecriture n'est faite qu'une fois
-    zonos: Mutex<Option<zonos::Server>>, // BANC D'ESSAI : serveur Zonos 3 (lance a la demande)
+    zonos: Mutex<Option<zonos::Server>>, // serveur Zonos 3 (lance a la demande)
+    speak_cancel: AtomicBool,            // demande d'annulation de la generation en cours
+}
+
+pub(crate) fn cancelled() -> String {
+    tr!("génération annulée", "generation cancelled")
+}
+
+/// Empeche la mise en veille de Windows tant que le garde vit (un long rendu perdrait sinon le moteur et le GPU).
+struct AwakeGuard;
+
+#[cfg(windows)]
+extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+
+impl AwakeGuard {
+    fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            SetThreadExecutionState(0x8000_0001); // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        }
+        AwakeGuard
+    }
+}
+
+impl Drop for AwakeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            SetThreadExecutionState(0x8000_0000); // ES_CONTINUOUS : retour au comportement normal
+        }
+    }
 }
 
 fn busy() -> String {
@@ -144,8 +178,10 @@ impl App {
             component_busy: AtomicBool::new(false),
             component_cancel: AtomicBool::new(false),
             audios_override: std::env::var_os("VOICECLONE_AUDIOS").map(PathBuf::from),
+            models_override: std::env::var_os("VOICECLONE_MODELS").map(PathBuf::from),
             voices_cache: OnceLock::new(),
             zonos: Mutex::new(None),
+            speak_cancel: AtomicBool::new(false),
         };
         app.seed_bundled_voices(); // la voix de Zen livree avec l'archive, au premier lancement
         Ok(app)
@@ -205,7 +241,14 @@ impl App {
 
     /// Dossier des modeles : `VOICECLONE_MODELS` s'il est defini (modeles partages entre installations), sinon `<donnees>\models`.
     pub fn models_dir(&self) -> PathBuf {
-        std::env::var_os("VOICECLONE_MODELS").map(PathBuf::from).unwrap_or_else(|| self.dir.join("models"))
+        self.models_override.clone().unwrap_or_else(|| self.dir.join("models"))
+    }
+
+    /// Dossier des modeles impose (essais : pas de variable d'environnement globale).
+    #[cfg(test)]
+    pub(crate) fn with_models_dir(mut self, dir: PathBuf) -> Self {
+        self.models_override = Some(dir);
+        self
     }
 
     /// Modele de synthese choisi dans Parametres (par defaut le 1.7B Q8).
@@ -519,6 +562,11 @@ impl App {
         if name.is_empty() {
             return Err(tr!("nom de voix vide", "empty voice name"));
         }
+        // Meme regle que l'import et que les balises [Nom] du texte : sinon la voix ne pourrait pas etre appelee.
+        let lower = name.to_lowercase();
+        if name.chars().count() > 60 || name.chars().any(|c| c.is_control() || c == '[' || c == ']') || lower == "pause" || lower.starts_with("pause ") {
+            return Err(tr!("nom de voix invalide (60 caractères au plus, sans crochets, et pas « pause »)", "invalid voice name (60 characters at most, no square brackets, not \"pause\")"));
+        }
         self.store.lock().unwrap().add_profile(name, language)
     }
 
@@ -535,7 +583,8 @@ impl App {
         }
         let dir = self.dir.join("profiles").join(profile_id.to_string());
         fs::create_dir_all(&dir).map_err(e)?;
-        let path = dir.join(format!("{}.wav", now_ms()?));
+        // Deux ajouts dans la meme milliseconde (import en rafale) ne doivent pas partager un fichier.
+        let path = cli::free_path(&dir, &now_ms()?.to_string());
         audio::write_wav(&path, pcm)?;
         let r = self.store.lock().unwrap().add_sample(profile_id, &path.to_string_lossy(), "");
         if r.is_err() {
@@ -810,15 +859,22 @@ impl App {
 
     /// Genere `text` avec la voix du profil. Le modele est charge au premier appel puis reste en memoire.
     /// `enhanced` : egaliseur + normalisation (comme le bouton « Amelioration ») ; `output` recoit alors cette version.
+    /// Demande l'arret de la generation en cours (effet entre deux morceaux).
+    pub fn cancel_speak(&self) {
+        self.speak_cancel.store(true, Ordering::Relaxed);
+    }
+
     pub fn speak(&self, text: &str, profile: Option<&str>, lang: Option<&str>, seed: Option<i64>, output: Option<&Path>, enhanced: bool) -> R<Value> {
+        let _awake = AwakeGuard::new();
         let items = script::parse(text)?;
         if !items.iter().any(|i| matches!(i, Item::Text(_))) {
             return Err(tr!("texte vide", "empty text"));
         }
         if let Some(o) = output {
             let wav = o.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav"));
-            if !o.is_absolute() || !wav {
-                return Err(tr!("output_path doit être un chemin absolu en .wav", "output_path must be an absolute path ending in .wav"));
+            // Pas de chemin reseau (\\hote\partage) ni de peripherique (\\.\) : Windows enverrait l'authentification de l'utilisateur.
+            if !o.is_absolute() || !wav || o.to_string_lossy().starts_with(r"\\") || o.to_string_lossy().starts_with("//") {
+                return Err(tr!("output_path doit être un chemin local absolu en .wav", "output_path must be a local absolute path ending in .wav"));
             }
         }
         // Distribution : la voix principale, puis chaque voix appelee par une balise [Nom] (sans tenir compte de la casse).
@@ -921,6 +977,11 @@ impl App {
                 warnings.push(tr!("vérification des mots impossible : Whisper n'est pas installé (Paramètres > Modèles)", "word check unavailable: Whisper is not installed (Settings > Models)"));
                 zcfg.passes = 1; // sans Whisper, plusieurs passes ne serviraient qu'a perdre du temps
             }
+            // Clonage de reference sans ses deux modeles (supprimes depuis) : repli sur l'empreinte de voix, en le disant.
+            if zcfg.reference && !models::ZONOS.iter().filter(|m| !m.4).all(|m| self.models_dir().join(m.0).is_file()) {
+                warnings.push(tr!("clonage de référence indisponible (modèles Zonos supplémentaires absents) : empreinte de voix utilisée", "reference cloning unavailable (extra Zonos models missing): voice fingerprint used"));
+                zcfg.reference = false;
+            }
             let zcfg = &zcfg;
             let mut ids: Vec<String> = vec![];
             for (vp, samples) in &cast {
@@ -946,31 +1007,47 @@ impl App {
                 let sig = format!("{}|{}|{}", vp.id, samples.iter().map(|s| s.id.to_string()).collect::<Vec<_>>().join(","), zcfg.reference);
                 ids.push(srv.speaker(&sig, &vp.name, wav.get_ref())?);
             }
-            let say: Vec<(&str, &str, &str)> = jobs
+            // Texte que Whisper doit retrouver : le texte d'origine (« RTX », pas « R T X » du dictionnaire), nombres en lettres
+            // comme la sortie de Whisper (« 22 » et « vingt-deux » se valent).
+            let expected: Vec<String> = jobs
                 .iter()
                 .filter_map(|&k| match &steps[k] {
-                    Step::Say(i, chunk, _) => Some((chunk.as_str(), lang_code(lang.as_deref().unwrap_or(&cast[*i].0.language)), ids[*i].as_str())),
+                    Step::Say(i, _, shown) => Some(normalize::numbers_to_words(shown, lang_code(lang.as_deref().unwrap_or(&cast[*i].0.language)))),
                     _ => None,
                 })
                 .collect();
-            // Whisper ecrit « 22 », le texte envoye dit « vingt-deux » : on normalise la sortie comme l'entree.
+            let say: Vec<(&str, &str, &str, &str)> = jobs
+                .iter()
+                .zip(&expected)
+                .filter_map(|(&k, exp)| match &steps[k] {
+                    Step::Say(i, chunk, _) => Some((chunk.as_str(), lang_code(lang.as_deref().unwrap_or(&cast[*i].0.language)), ids[*i].as_str(), exp.as_str())),
+                    _ => None,
+                })
+                .collect();
             let check = |pcm: &[f32], code: &str| transcribe::transcribe(&self.dir, pcm, code).ok().map(|h| normalize::numbers_to_words(&h, code));
-            let res = srv.synth_many(zcfg, &say, seed, &check);
-            // Erreur de connexion (et non reponse d'erreur du serveur) : il s'est probablement arrete, on le relance a la suite.
-            if matches!(&res, Err(m) if !m.starts_with("Zonos HTTP")) {
+            // Zonos ne lit que ces langues : les autres seraient dites avec la phonetique anglaise, sans erreur visible.
+            if let Some(&(_, code, _, _)) = say.iter().find(|s| !zonos::supports(s.1)) {
+                warnings.push(tr!("langue « {} » non gérée par Zonos 3 : elle sera lue avec l'anglais (choisissez Qwen3-TTS pour cette voix)", "language \"{}\" is not supported by Zonos 3: it will be read as English (pick Qwen3-TTS for this voice)", code));
+            }
+            self.speak_cancel.store(false, Ordering::Relaxed);
+            let res = srv.synth_many(zcfg, &say, seed, &check, &self.speak_cancel);
+            // Plantage, connexion coupee ou erreur 5xx : le serveur est jete et relance a la prochaine generation.
+            // Une erreur 4xx (requete refusee) ne vient pas du serveur lui-meme : on le garde.
+            if matches!(&res, Err(m) if !m.starts_with("Zonos HTTP 4") && *m != cancelled()) {
                 *zs = None;
             }
             let mut imperfect = 0;
             for (&k, (mut pcm, score)) in jobs.iter().zip(res?) {
-                imperfect += usize::from(zcfg.passes > 1 && score > 0.0);
+                imperfect += usize::from(score > 0.0 && (zcfg.passes > 1 || score >= 1.0));
                 audio::trim_silence(&mut pcm, 50);
                 *pieces[k].lock().unwrap() = Some(Ok(pcm));
             }
             if imperfect > 0 {
-                warnings.push(tr!("{} morceau(x) gardé(s) avec des erreurs de mots résiduelles après {} passes (relisez-les)", "{} piece(s) kept with remaining word errors after {} passes (please review)", imperfect, zcfg.passes));
+                warnings.push(tr!("{} morceau(x) douteux gardé(s) (erreurs de mots ou audio anormal) après {} passe(s) : relisez-les", "{} doubtful piece(s) kept (word errors or abnormal audio) after {} pass(es): please review", imperfect, zcfg.passes));
             }
           } else {
             let mut rt = self.rt.lock().unwrap_or_else(PoisonError::into_inner);
+            self.speak_cancel.store(false, Ordering::Relaxed);
             self.ensure_engine(&mut rt)?;
             let Runtime { engine, voices, .. } = &mut *rt;
             let engine = &engine.as_ref().unwrap().1;
@@ -985,17 +1062,21 @@ impl App {
                         "voice \"{}\": the transcript of sample {} does not match its audio; it is ignored (less faithful cloning). Fix it in the app.",
                         vp.name, bad.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")));
                 }
-                let complete = bad.is_empty() && samples.iter().all(|s| !s.ref_text.trim().is_empty());
-                let signature: String = samples.iter().map(|s| format!("{}:{}|", s.id, s.ref_text)).collect::<String>() + if complete { "icl" } else { "x" };
+                // Seuls les echantillons a transcription douteuse sont ecartes de la reference ; les autres gardent le clonage fidele.
+                // Si tous sont douteux (ou sans texte), timbre seul avec tout l'audio.
+                let good: Vec<&store::Sample> = samples.iter().enumerate().filter(|(i, _)| !bad.contains(&(i + 1))).map(|(_, s)| s).collect();
+                let complete = !good.is_empty() && good.iter().all(|s| !s.ref_text.trim().is_empty());
+                let used_samples: Vec<&store::Sample> = if complete { good } else { samples.iter().collect() };
+                let signature: String = used_samples.iter().map(|s| format!("{}:{}|", s.id, s.ref_text)).collect::<String>() + if complete { "icl" } else { "x" };
                 if voices.get(&vp.id).map_or(true, |(sig, _)| *sig != signature) {
-                    // Tous les echantillons du profil servent, bout a bout, avec 300 ms de silence entre eux.
+                    // Les echantillons retenus servent bout a bout, avec 300 ms de silence entre eux.
                     let mut reference = Vec::new();
-                    for s in samples {
+                    for s in &used_samples {
                         reference.extend(audio::read_wav_24k(Path::new(&s.audio))?);
                         reference.resize(reference.len() + audio::SR as usize * 3 / 10, 0.0);
                     }
-                    // Le clonage fidele exige la transcription (correcte) de tout l'audio ; sinon timbre seul (moins fidele).
-                    let ref_text = complete.then(|| samples.iter().map(|s| s.ref_text.trim()).collect::<Vec<_>>().join(" "));
+                    // Le clonage fidele exige la transcription (correcte) de tout l'audio retenu ; sinon timbre seul (moins fidele).
+                    let ref_text = complete.then(|| used_samples.iter().map(|s| s.ref_text.trim()).collect::<Vec<_>>().join(" "));
                     voices.insert(vp.id, (signature, engine.voice(&reference, ref_text.as_deref())?));
                 }
             }
@@ -1006,7 +1087,7 @@ impl App {
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| loop {
-                        if failed.load(Ordering::Relaxed) {
+                        if failed.load(Ordering::Relaxed) || self.speak_cancel.load(Ordering::Relaxed) {
                             break;
                         }
                         let j = next.fetch_add(1, Ordering::Relaxed);
@@ -1022,6 +1103,9 @@ impl App {
                     });
                 }
             });
+            if self.speak_cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
           }
             // Memoire : une seule reservation pour tout l'audio (une heure = 345 Mo ; sans cela, les agrandissements successifs triplent le pic).
             let total: usize = steps.iter().enumerate().map(|(k, st)| match st {
@@ -1148,9 +1232,8 @@ mod tests {
         if !models.join(models::DEFAULT_TALKER).exists() {
             return;
         }
-        std::env::set_var("VOICECLONE_MODELS", &models);
         let dir = std::env::temp_dir().join(format!("voiceclone-gpu-{}", std::process::id()));
-        let app = App::open(dir.clone()).unwrap();
+        let app = App::open(dir.clone()).unwrap().with_models_dir(models);
         let best = engine::auto_order(&engine::devices())[0].clone();
 
         app.store.lock().unwrap().set_setting("device", "CUDA0").unwrap();

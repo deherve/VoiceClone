@@ -129,6 +129,10 @@ pub fn wer(expected: &str, heard: &str) -> f64 {
     prev[b.len()] as f64 / a.len() as f64
 }
 
+pub(crate) fn supports(code: &str) -> bool {
+    matches!(code, "en" | "fr" | "de" | "es" | "it" | "pt")
+}
+
 fn language(code: &str) -> &'static str {
     match code {
         "fr" => "fr_fr", "de" => "de_de", "es" => "es_es", "it" => "it_it", "pt" => "pt_pt", _ => "en_us",
@@ -140,7 +144,7 @@ impl Server {
     pub fn start(home: &Path, gguf: &Path, log: &Path) -> R<Server> {
         let model = gguf.join("backbone-ptq.gguf");
         if !model.is_file() {
-            return Err(format!("modèle Zonos introuvable : {}", model.display()));
+            return Err(tr!("modèle Zonos introuvable : {}", "Zonos model not found: {}", model.display()));
         }
         let logf = std::fs::File::create(log).map_err(e)?;
         let port = free_port()?;
@@ -148,28 +152,28 @@ impl Server {
         cmd.current_dir(home).arg(&model).args(["--gpu", "--port", &port.to_string()]).stdout(Stdio::from(logf.try_clone().map_err(e)?)).stderr(Stdio::from(logf)).stdin(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-        let child = cmd.spawn().map_err(|x| format!("impossible de lancer zonos3-server : {x}"))?;
+        let child = cmd.spawn().map_err(|x| tr!("impossible de lancer zonos3-server : {}", "cannot start zonos3-server: {}", x))?;
         crate::jobs::adopt(&child);
         let mut s = Server { child, port, ids: HashMap::new() };
         let t0 = Instant::now();
         loop {
             // D'abord notre enfant : s'il est mort, la reponse eventuelle du port ne vient pas de lui.
             if let Some(st) = s.child.try_wait().map_err(e)? {
-                return Err(format!("zonos3-server s'est arrêté ({st}) ; voir {}", log.display()));
+                return Err(tr!("zonos3-server s'est arrêté ({}) : mémoire vidéo insuffisante ou pilote Vulkan absent ? Voir {}", "zonos3-server stopped ({}): not enough video memory or no Vulkan driver? See {}", st, log.display()));
             }
             if ureq::get(&url(port, "/v2/capabilities")).timeout(Duration::from_secs(2)).call().is_ok() {
                 return Ok(s);
             }
             if t0.elapsed() > Duration::from_secs(180) {
-                return Err("zonos3-server ne répond pas (180 s)".into());
+                return Err(tr!("zonos3-server ne répond pas (180 s)", "zonos3-server does not answer (180 s)"));
             }
             std::thread::sleep(Duration::from_millis(300));
         }
     }
 
-    /// Le processus du serveur tourne encore (un plantage, par exemple memoire video saturee, l'arrete sans prevenir).
+    /// Le processus tourne et repond : juste apres un arret brutal, `try_wait` peut encore voir le processus un instant.
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.child.try_wait(), Ok(None)) && ureq::get(&url(self.port, "/v2/capabilities")).timeout(Duration::from_secs(2)).call().is_ok()
     }
 
     /// Enregistre (une fois par signature) l'audio de reference d'une voix et renvoie son identifiant.
@@ -204,10 +208,12 @@ impl Server {
         Ok(resample(&mono, spec.sample_rate, crate::audio::SR))
     }
 
-    /// Genere chaque `(texte, langue, voix)`, jusqu'a `cfg.passes` candidats chacun ; voir `best_of`.
-    pub fn synth_many(&self, cfg: &Config, jobs: &[(&str, &str, &str)], seed: i64, check: Check) -> R<Vec<(Vec<f32>, f64)>> {
-        let texts: Vec<(&str, &str)> = jobs.iter().map(|j| (j.0, j.1)).collect();
-        best_of(&texts, cfg.passes, seed, &|j, s| self.once(cfg, jobs[j].0, jobs[j].1, jobs[j].2, s), check)
+    /// Genere chaque `(texte envoye, langue, voix, texte attendu par Whisper)`, jusqu'a `cfg.passes` candidats chacun ;
+    /// voir `best_of`. Le texte attendu est celui d'origine (avant dictionnaire de prononciation) : Whisper ecrit « RTX »,
+    /// pas « R T X ».
+    pub fn synth_many(&self, cfg: &Config, jobs: &[(&str, &str, &str, &str)], seed: i64, check: Check, cancel: &std::sync::atomic::AtomicBool) -> R<Vec<(Vec<f32>, f64)>> {
+        let texts: Vec<(&str, &str)> = jobs.iter().map(|j| (j.3, j.1)).collect();
+        best_of(&texts, cfg.passes, seed, &|j, s| self.once(cfg, jobs[j].0, jobs[j].1, jobs[j].2, s), check, cancel)
     }
 }
 
@@ -218,9 +224,10 @@ pub type Check<'a> = &'a (dyn Fn(&[f32], &str) -> Option<String> + Sync);
 /// se genere (carte graphique et processeur travaillent ensemble). On s'arrete des qu'un texte a zero erreur ; sinon on
 /// garde le candidat qui en a le moins. Un candidat muet, trop court ou que Whisper ne comprend pas vaut 1,0 (jamais
 /// « parfait »). Retourne l'audio 24 kHz et le taux d'erreur de mots (0 partout si `passes` vaut 1 : pas de verification).
-fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i64) -> R<Vec<f32>>, check: Check) -> R<Vec<(Vec<f32>, f64)>> {
+fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i64) -> R<Vec<f32>>, check: Check, cancel: &std::sync::atomic::AtomicBool) -> R<Vec<(Vec<f32>, f64)>> {
     let mut best: Vec<Option<(f64, Vec<f32>)>> = jobs.iter().map(|_| None).collect();
-    for round in 0..passes.max(1) {
+    // Meme a une seule passe, un candidat muet, trop court ou non fini (NaN) recoit un tour de relance.
+    for round in 0..if passes <= 1 { 2 } else { passes } {
         let pending: Vec<usize> = (0..jobs.len()).filter(|&j| best[j].as_ref().map_or(true, |b| b.0 > 0.0)).collect();
         if pending.is_empty() {
             break;
@@ -230,10 +237,12 @@ fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i6
         let produced: R<()> = std::thread::scope(move |s| {
             s.spawn(move || {
                 for (j, pcm) in rx {
-                    let score = if passes <= 1 || words(jobs[j].0).is_empty() {
+                    let score = if words(jobs[j].0).is_empty() {
                         0.0
-                    } else if pcm.len() <= crate::audio::SR as usize / 4 {
+                    } else if pcm.len() <= crate::audio::SR as usize / 4 || pcm.iter().any(|x| !x.is_finite()) {
                         1.0
+                    } else if passes <= 1 {
+                        0.0
                     } else {
                         check(&pcm, jobs[j].1).map_or(1.0, |h| wer(jobs[j].0, &h))
                     };
@@ -243,7 +252,17 @@ fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i6
                 }
             });
             for &j in &pending {
-                if tx.send((j, gen(j, seed + round as i64)?)).is_err() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(crate::cancelled());
+                }
+                // Une erreur au premier tour : une seule nouvelle tentative (autre graine) avant d'abandonner.
+                // Aux tours suivants le morceau a deja un candidat : on le garde et on arrete la recherche.
+                let pcm = match gen(j, seed + round as i64) {
+                    Ok(p) => p,
+                    Err(_) if round > 0 => break,
+                    Err(_) => gen(j, seed + 1000)?,
+                };
+                if tx.send((j, pcm)).is_err() {
                     break;
                 }
             }
@@ -256,7 +275,16 @@ fn best_of(jobs: &[(&str, &str)], passes: u32, seed: i64, gen: &dyn Fn(usize, i6
         }
         produced?;
     }
-    best.into_iter().map(|b| b.map(|(s, p)| (p, s)).ok_or_else(|| "Zonos n'a produit aucun audio".to_string())).collect()
+    best.into_iter()
+        .map(|b| {
+            b.map(|(s, mut p)| {
+                // Un NaN restant (aucun candidat sain) rendrait muet tout le reste du rendu dans le filtre.
+                p.iter_mut().filter(|x| !x.is_finite()).for_each(|x| *x = 0.0);
+                (p, s)
+            })
+            .ok_or_else(|| "Zonos n'a produit aucun audio".to_string())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -287,11 +315,39 @@ mod tests {
             Ok(vec![seed as f32; 7000])
         };
         let check = |pcm: &[f32], _: &str| Some(if pcm[0] == 1.0 { "bonjour a tous" } else { "bonjour" }.to_string());
-        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &check).unwrap();
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &check, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!((r[0].0[0], r[0].1, calls.load(std::sync::atomic::Ordering::Relaxed)), (1.0, 0.0, 2));
         // Une seule passe : pas de verification (score 0), un seul appel.
-        let r = best_of(&[("a", "fr"), ("b", "fr")], 1, 5, &gen, &check).unwrap();
+        let r = best_of(&[("a", "fr"), ("b", "fr")], 1, 5, &gen, &check, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!((r.len(), r[1].1), (2, 0.0));
+    }
+
+    #[test]
+    fn best_of_retries_nan_and_short_candidates_even_with_one_pass() {
+        let gen = |_: usize, seed: i64| -> R<Vec<f32>> {
+            Ok(match seed {
+                0 => vec![f32::NAN; 7000],
+                _ => vec![0.1; 7000],
+            })
+        };
+        let none = |_: &[f32], _: &str| None;
+        let r = best_of(&[("bonjour", "fr")], 1, 0, &gen, &none, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(r[0].0.iter().all(|x| x.is_finite()) && r[0].1 == 0.0);
+        // Aucun candidat sain : le NaN est remplace par du silence et le score reste a 1.
+        let all_nan = |_: usize, _: i64| -> R<Vec<f32>> { Ok(vec![f32::NAN; 7000]) };
+        let r = best_of(&[("bonjour", "fr")], 1, 0, &all_nan, &none, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(r[0].0.iter().all(|x| *x == 0.0) && r[0].1 == 1.0);
+    }
+
+    #[test]
+    fn best_of_keeps_the_best_when_a_later_round_fails() {
+        let gen = |_: usize, seed: i64| -> R<Vec<f32>> { if seed == 0 { Ok(vec![0.2; 7000]) } else { Err("HTTP 500".into()) } };
+        let bad = |_: &[f32], _: &str| Some("autre chose".to_string());
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &bad, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(r[0].0.len(), 7000, "le premier candidat est garde malgre l'erreur du tour suivant");
+        // Erreur des le premier tour : une nouvelle tentative, puis echec.
+        let always = |_: usize, _: i64| -> R<Vec<f32>> { Err("HTTP 500".into()) };
+        assert!(best_of(&[("bonjour", "fr")], 3, 0, &always, &bad, &std::sync::atomic::AtomicBool::new(false)).is_err());
     }
 
     #[test]
@@ -299,7 +355,7 @@ mod tests {
         // Graine 0 : 100 echantillons (muet) ; graine 1 : audio correct. Le muet ne doit pas etre garde.
         let gen = |_: usize, seed: i64| -> R<Vec<f32>> { Ok(vec![0.5; if seed == 0 { 100 } else { 7000 }]) };
         let heard = |_: &[f32], _: &str| Some("bonjour a tous".to_string());
-        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &heard).unwrap();
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &heard, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!((r[0].0.len(), r[0].1), (7000, 0.0));
         // Whisper ne comprend rien (ou est en panne) : jamais « parfait », toutes les passes sont utilisees.
         let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -308,7 +364,7 @@ mod tests {
             Ok(vec![0.5; 7000])
         };
         let nothing = |_: &[f32], _: &str| None;
-        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &nothing).unwrap();
+        let r = best_of(&[("bonjour a tous", "fr")], 3, 0, &gen, &nothing, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!((r[0].1, calls.load(std::sync::atomic::Ordering::Relaxed)), (1.0, 3));
     }
 

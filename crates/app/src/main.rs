@@ -8,6 +8,17 @@ use voiceclone::{components, data_dir, mcp, tr, update, App, R};
 
 type Core<'a> = State<'a, Arc<App>>;
 
+/// Travail long hors du thread de l'interface : une commande synchrone gele la fenetre pendant qu'elle s'execute.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|x| x.to_string())?
+}
+
+/// `explorer.exe` du dossier Windows (jamais celui d'un dossier du PATH).
+fn explorer() -> std::process::Command {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::process::Command::new(std::path::Path::new(&root).join("explorer.exe"))
+}
+
 struct McpInfo(Value);
 
 #[tauri::command]
@@ -159,8 +170,9 @@ fn transcribe_cancel() {
 }
 
 #[tauri::command]
-fn transcribe_remove(app: Core<'_>) -> R<()> {
-    voiceclone::transcribe::remove(&app.data_dir())
+async fn transcribe_remove(app: Core<'_>) -> R<()> {
+    let dir = app.data_dir();
+    blocking(move || voiceclone::transcribe::remove(&dir)).await
 }
 
 /// Transcrit un echantillon et enregistre le texte ; retourne ce texte.
@@ -172,8 +184,9 @@ async fn transcribe_sample(app: Core<'_>, id: i64) -> R<String> {
 
 /// Analyse de qualite des echantillons d'une voix (assistant de qualite).
 #[tauri::command]
-fn voice_quality(app: Core<'_>, profile_id: i64) -> R<Value> {
-    app.voice_quality(profile_id)
+async fn voice_quality(app: Core<'_>, profile_id: i64) -> R<Value> {
+    let app = app.inner().clone();
+    blocking(move || app.voice_quality(profile_id)).await
 }
 
 /// Dossier Voix du programme et ce qu'il contient (une voix par sous-dossier).
@@ -190,20 +203,25 @@ fn export_voice(app: Core<'_>, name: String) -> R<String> {
 }
 
 #[tauri::command]
-fn export_all_voices(app: Core<'_>) -> R<Vec<String>> {
-    app.export_all_voices()
+async fn export_all_voices(app: Core<'_>) -> R<Vec<String>> {
+    let app = app.inner().clone();
+    blocking(move || app.export_all_voices()).await
 }
 
 /// Importe les voix du dossier Voix : {imported, existing, errors}.
 #[tauri::command]
-fn import_voices(app: Core<'_>) -> R<Value> {
-    let (imported, existing, errors) = app.import_voices_report(&app.voices_dir())?;
-    Ok(json!({"imported": imported, "existing": existing, "errors": errors}))
+async fn import_voices(app: Core<'_>) -> R<Value> {
+    let app = app.inner().clone();
+    blocking(move || {
+        let (imported, existing, errors) = app.import_voices_report(&app.voices_dir())?;
+        Ok(json!({"imported": imported, "existing": existing, "errors": errors}))
+    })
+    .await
 }
 
 #[tauri::command]
 fn open_voices_dir(app: Core<'_>) -> R<()> {
-    std::process::Command::new("explorer").arg(app.voices_dir()).spawn().map(|_| ()).map_err(|x| x.to_string())
+    explorer().arg(app.voices_dir()).spawn().map(|_| ()).map_err(|x| x.to_string())
 }
 
 #[tauri::command]
@@ -212,8 +230,9 @@ fn mark_heard(app: Core<'_>, id: i64) -> R<()> {
 }
 
 #[tauri::command]
-fn delete_all_generations(app: Core<'_>) -> R<usize> {
-    app.delete_all_generations()
+async fn delete_all_generations(app: Core<'_>) -> R<usize> {
+    let app = app.inner().clone();
+    blocking(move || app.delete_all_generations()).await
 }
 
 #[tauri::command]
@@ -230,11 +249,21 @@ async fn speak(app: Core<'_>, text: String, profile: String) -> R<Value> {
         .map_err(|x| x.to_string())?
 }
 
+/// Annule la generation en cours (effet entre deux morceaux).
+#[tauri::command]
+fn cancel_speak(app: Core<'_>) {
+    app.cancel_speak();
+}
+
 /// Octets WAV d'une generation ou d'un echantillon, pour le lecteur de la webview.
 #[tauri::command]
-fn audio(app: Core<'_>, kind: String, id: i64) -> R<Response> {
-    let path = app.audio_path(&kind, id)?;
-    Ok(Response::new(std::fs::read(&path).map_err(|x| format!("{} : {x}", path.display()))?))
+async fn audio(app: Core<'_>, kind: String, id: i64) -> R<Response> {
+    let app = app.inner().clone();
+    blocking(move || {
+        let path = app.audio_path(&kind, id)?;
+        Ok(Response::new(std::fs::read(&path).map_err(|x| format!("{} : {x}", path.display()))?))
+    })
+    .await
 }
 
 /// Ce qu'il faut pour connecter une IA ou un script : adresse du connecteur MCP et chemins reels des programmes
@@ -275,7 +304,7 @@ async fn check_update() -> R<Value> {
 }
 
 fn open_in_browser(url: &str) -> R<()> {
-    std::process::Command::new("explorer").arg(url).spawn().map(|_| ()).map_err(|x| x.to_string())
+    explorer().arg(url).spawn().map(|_| ()).map_err(|x| x.to_string())
 }
 
 /// Ouvre la page d'une release du depot, et seulement elle.
@@ -361,8 +390,9 @@ async fn waveform(app: Core<'_>, kind: String, id: i64) -> R<Vec<u8>> {
 }
 
 #[tauri::command]
-fn set_enhanced(app: Core<'_>, id: i64, on: bool) -> R<()> {
-    app.set_enhanced(id, on)
+async fn set_enhanced(app: Core<'_>, id: i64, on: bool) -> R<()> {
+    let app = app.inner().clone();
+    blocking(move || app.set_enhanced(id, on)).await
 }
 
 /// Demande ou enregistrer (boite « Enregistrer sous », nom propose modifiable) puis ecrit la version
@@ -470,13 +500,13 @@ fn set_engine_settings(app: Core<'_>, engine: String, passes: u32, reference: bo
 #[tauri::command]
 fn reveal(app: Core<'_>, id: i64) -> R<()> {
     let path = app.audio_path("generation", id)?;
-    std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn().map(|_| ()).map_err(|x| x.to_string())
+    explorer().arg(format!("/select,{}", path.display())).spawn().map(|_| ()).map_err(|x| x.to_string())
 }
 
 /// Ouvre le dossier Audios du programme dans l'Explorateur.
 #[tauri::command]
 fn open_audios_dir(app: Core<'_>) -> R<()> {
-    std::process::Command::new("explorer").arg(app.audios_dir()).spawn().map(|_| ()).map_err(|x| x.to_string())
+    explorer().arg(app.audios_dir()).spawn().map(|_| ()).map_err(|x| x.to_string())
 }
 
 // ---------------------------------------------------------------- modeles (page Parametres)
@@ -522,8 +552,9 @@ async fn gpu(app: Core<'_>) -> R<Value> {
 }
 
 #[tauri::command]
-fn set_gpu(app: Core<'_>, device: String, fa: String, clamp: String) -> R<()> {
-    app.set_gpu(&device, &fa, &clamp)
+async fn set_gpu(app: Core<'_>, device: String, fa: String, clamp: String) -> R<()> {
+    let app = app.inner().clone();
+    blocking(move || app.set_gpu(&device, &fa, &clamp)).await
 }
 
 /// Prechauffe le modele en arriere-plan (l'utilisateur commence a ecrire) ; rend la main tout de suite.
@@ -540,11 +571,38 @@ fn unload_model(app: Core<'_>) -> R<()> {
 
 #[tauri::command]
 fn open_models_dir(app: Core<'_>) -> R<()> {
-    std::process::Command::new("explorer").arg(app.models_dir()).spawn().map(|_| ()).map_err(|x| x.to_string())
+    explorer().arg(app.models_dir()).spawn().map(|_| ()).map_err(|x| x.to_string())
+}
+
+/// Message d'erreur visible : le programme n'a pas de console, une sortie silencieuse laisserait l'utilisateur sans piste.
+fn fatal(message: &str) -> ! {
+    rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("VoiceClone").set_description(message).show();
+    std::process::exit(1)
+}
+
+/// Une seule fenetre a la fois : une seconde instance doublerait la memoire video et bloquerait la mise a jour.
+#[cfg(windows)]
+fn single_instance() {
+    extern "system" {
+        fn CreateMutexW(attrs: *const core::ffi::c_void, owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let name: Vec<u16> = "Local\\VoiceClone-instance".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if !handle.is_null() && GetLastError() == 183 {
+            fatal(&tr!("VoiceClone est déjà ouvert (cherchez sa fenêtre dans la barre des tâches).", "VoiceClone is already running (look for its window in the taskbar)."));
+        }
+        // La poignee reste ouverte jusqu'a la fin du processus : c'est elle qui tient le verrou.
+    }
 }
 
 fn main() {
-    let core = Arc::new(data_dir().and_then(App::open).expect("ouverture des données VoiceClone"));
+    #[cfg(windows)]
+    single_instance();
+    let core = Arc::new(data_dir().and_then(App::open).unwrap_or_else(|x| {
+        fatal(&tr!("VoiceClone ne peut pas ouvrir ses données :\n\n{}\n\nVérifiez que le dossier de données est accessible en écriture (mode portable : dossier du programme, clé USB non protégée).", "VoiceClone cannot open its data:\n\n{}\n\nCheck that the data folder is writable (portable mode: program folder, USB drive not write-protected).", x))
+    }));
     let port = mcp::port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     // Port deja pris (autre VoiceClone ouvert) : la fenetre marche quand meme et l'affiche.
@@ -573,7 +631,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             mcp_info, profiles, create_profile, delete_profile, samples, add_sample, set_sample_text,
-            delete_sample, generations, delete_generation, speak, audio, reveal, waveform, set_enhanced, download,
+            delete_sample, generations, delete_generation, speak, cancel_speak, audio, reveal, waveform, set_enhanced, download,
             connection_info, open_audios_dir, mark_heard, voice_quality, write_estimate, writer_status, writer_install, writer_cancel_install, writer_remove, write_text, write_cancel, download_srt, export_stems, phoneticize, pronunciations, set_pronunciations, transcribe_status, transcribe_install, transcribe_cancel, transcribe_remove, transcribe_sample, voices_info, export_voice, export_all_voices, import_voices, open_voices_dir, delete_all_generations, get_lang, set_lang, app_version, check_update, install_update, update_log, open_release, open_official, components, install_component, cancel_component,
             engine_settings, set_engine_settings, models, gpu, set_gpu, set_model, download_model, cancel_download, delete_model, preload, unload_model, open_models_dir
         ])

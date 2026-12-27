@@ -61,7 +61,7 @@ pub fn is_release_url(url: &str) -> bool {
 pub fn parse_release(body: &Value, current: &str) -> R<Value> {
     let bad = || tr!("réponse GitHub inattendue", "unexpected GitHub response");
     let tag = body["tag_name"].as_str().ok_or_else(bad)?;
-    parse_version(tag).ok_or_else(bad)?;
+    let tag_version = parse_version(tag).ok_or_else(bad)?;
     let url = body["html_url"].as_str().filter(|u| is_release_url(u)).ok_or_else(bad)?;
     // Texte seulement, borne : l'interface l'affiche avec textContent.
     let notes: String = body["body"].as_str().unwrap_or("").chars().take(3000).collect();
@@ -71,7 +71,9 @@ pub fn parse_release(body: &Value, current: &str) -> R<Value> {
             let url = x["browser_download_url"].as_str().filter(|u| u.starts_with(&format!("{}download/", releases_prefix())))?;
             // Empreinte SHA-256 publiee par GitHub pour ce fichier (« sha256:<64 hex> ») : sans elle, pas d'installation automatique.
             let sha = x["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-            (name.ends_with(".zip")).then(|| json!({"name": name, "size": x["size"].as_u64().unwrap_or(0), "url": url, "sha256": sha}))
+            // L'archive doit porter la version annoncee : une release alteree ne peut pas faire « mettre a jour » vers une ancienne.
+            let same = name.strip_prefix("VoiceClone-").and_then(|r| r.strip_suffix("-windows-x64.zip")).and_then(parse_version) == Some(tag_version);
+            (name.ends_with(".zip") && same).then(|| json!({"name": name, "size": x["size"].as_u64().unwrap_or(0), "url": url, "sha256": sha}))
         })
     });
     Ok(json!({
@@ -219,7 +221,7 @@ pub fn apply(staged: &Path, install_dir: &Path, exe: &Path, pid: u32, data_dir: 
     fs::write(&script, [&[0xEF, 0xBB, 0xBF][..], APPLY_SCRIPT.as_bytes()].concat()).map_err(e)?;
     let log = dir.join("update.log");
     let _ = fs::remove_file(&log);
-    let mut cmd = std::process::Command::new("powershell");
+    let mut cmd = std::process::Command::new(crate::components::system32(r"WindowsPowerShell\v1.0\powershell.exe"));
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // pas de fenetre de console
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])

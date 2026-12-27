@@ -9,8 +9,8 @@ if (-not $dumpbin) { throw 'dumpbin.exe introuvable (Visual Studio Build Tools).
 $dir = (Resolve-Path $Dir).Path
 $here = (Get-ChildItem $dir -File | ForEach-Object { $_.Name.ToLower() })
 $system = "$env:SystemRoot\System32"
-$notWindows = '^(vcruntime|msvcp|vcomp|concrt|vccorlib|mfc)'   # runtimes Visual C++ : a fournir
-$optional = @{ 'vulkan-1.dll' = 'fourni par le pilote graphique (sans lui le calcul retombe sur le processeur)' }
+$notWindows = '^(vcruntime|msvcp|vcomp|concrt|vccorlib|mfc|vulkan-1)'   # runtimes Visual C++ et loader Vulkan : a fournir (sans eux le programme ne demarre pas)
+$optional = @{}
 
 $missing = @{}; $notes = @{}
 foreach ($f in Get-ChildItem $dir -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {

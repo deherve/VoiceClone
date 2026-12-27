@@ -31,6 +31,8 @@ pub fn write_wav(path: &Path, pcm: &[f32]) -> R<()> {
 
 /// Passe-haut 60 Hz + passe-bas 8 kHz : supprime le souffle aigu du moteur (regle valide a l'ecoute).
 pub fn clean(pcm: &mut [f32]) {
+    // Un seul NaN/inf rendrait NaN l'etat du filtre, donc muet tout ce qui suit.
+    pcm.iter_mut().filter(|x| !x.is_finite()).for_each(|x| *x = 0.0);
     biquad(pcm, 60.0, true);
     biquad(pcm, 8000.0, false);
 }

@@ -205,8 +205,9 @@ fn server_run(d: &Path, wav: &Path, lang: &str) -> R<String> {
         let port = crate::zonos::free_port()?;
         SERVER_PORT.store(port, Ordering::Relaxed);
         let url = format!("http://127.0.0.1:{port}");
-        let mut cmd = Command::new(exe);
-        cmd.arg("-m").arg(d.join(MODEL_FILE)).args(["--host", "127.0.0.1", "--port", &port.to_string(), "-t", &threads.to_string()]);
+        let mut cmd = Command::new(&exe);
+        crate::components::tune_child(&mut cmd, &exe);
+        cmd.arg("-m").arg(d.join(MODEL_FILE)).args(["--host", "127.0.0.1", "--port", &port.to_string(), "-t", &threads.to_string(), "-nf", "-nt"]);
         cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
@@ -248,6 +249,7 @@ fn kill_server(g: &mut Option<std::process::Child>) {
 fn run(cli: &Path, model: &Path, wav: &Path, lang: &str) -> R<String> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let mut cmd = Command::new(cli);
+    crate::components::tune_child(&mut cmd, cli);
     cmd.arg("-m").arg(model).arg("-f").arg(wav).args(["-l", lang, "-nt", "-np", "-t"]).arg(threads.to_string());
     cmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
     #[cfg(windows)]

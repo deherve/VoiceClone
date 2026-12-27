@@ -28,6 +28,7 @@
 - **Text to speech** in a three-zone window: voices and samples, text to say, list of generations (waveform, play, copy the text).
 - **Tags and dialogues**: buttons above the text insert `[pause]` (1 s, or `[pause 2.5s]`) and one `[VoiceName]` tag per voice at the cursor; the text after a voice tag is spoken with that voice, so a long multi-voice dialogue is one generation. Long texts are generated in pieces of 30 s at most and merged. The cloning model understands no emotion tags: to change the tone, add a voice recorded in that tone (e.g. "Zen cheerful") and use its tag.
 - **One colour per voice**: the text box repaints each part of the text in the colour of the voice that will speak it (readable in all four themes); a generation spoken by several voices is labelled "multiple". A button in the Generations header deletes all generated audios (with confirmation).
+- **Second engine, Zonos 3-Mini (optional)**: a local server (folder `zonos`) that reads each piece several times and keeps the one Whisper hears best (word check), with expressive delivery. Models (about 3.4 GB, plus 5.6 GB for reference cloning) are downloaded from Settings > Models; pick the engine in the list above the text. The word check needs Whisper (Settings > Models); without it a single pass is made.
 - **Write with AI (local)**: an icon above the text box opens a window where a light AI (Qwen3 4B Instruct, French and English) writes a story or a multi-voice dialogue with your tags and pauses. You choose the type, language, tone (natural, warm, cheerful, dramatic, funny, calm), the voices and the **reading time in minutes, up to 2 hours**: long texts are planned and written in parts (a one-hour podcast takes a few minutes). The engine (llama.cpp, Vulkan) and the model (2.4 GB, Apache 2.0) are downloaded from Settings > Models, checked by SHA-256, and run only on request.
 - **Phonetic version**: an "Original | Phonetic" switch above the text rewrites it the way a French speaker says it (English words respelled, acronyms spelled, numbers in words); edit either version and switch back and forth.
 - **Pronunciation dictionary and numbers** (Settings > Pronunciation): your own replacements ("RTX" -> "R T X"), and numbers written out in words (French and English).
@@ -56,7 +57,7 @@ VoiceClone is inspired by [**Voicebox**](https://github.com/jamiepine/voicebox) 
 4. **Studio**: create a voice, add a sample and its transcript, type a text, **Generate**.
 
 *Portable mode*: create an empty file named `portable` next to the program; your data then stay in a `data` folder instead of `%APPDATA%\VoiceClone`.
-Requirements: Windows 10/11 64-bit, a graphics driver with Vulkan (otherwise the processor is used, about 4 times slower).
+Requirements: Windows 10/11 64-bit with the Microsoft Edge WebView2 runtime (included in Windows 11 and up-to-date Windows 10). A graphics driver with Vulkan speeds things up (otherwise the processor is used, about 4 times slower); the Vulkan loader and the Visual C++ runtimes are included in the archive.
 
 ### Using it from Claude Code, an AI or a script
 
@@ -93,7 +94,7 @@ Settings > *Graphics card* lists the detected devices, proposes the best one (CU
 
 ### Updates
 
-VoiceClone checks the latest GitHub release (once a day at startup, or on demand; it can be turned off in Settings), shows a badge with the release notes and opens the release page. To update, download the new archive, close VoiceClone and replace its files: your data are kept. Versions go up by 0.0.1 and roll over after 9 (0.1.9 → 0.2.0); see [CHANGELOG.md](CHANGELOG.md).
+VoiceClone checks the latest GitHub release (once a day at startup, or on demand; it can be turned off in Settings), shows a badge with the release notes and opens the release page. To update, use the update card in Settings (one click, see above) or download the new archive, close VoiceClone and replace its files: your data are kept. Versions go up by 0.0.1 and roll over after 9 (0.1.9 → 0.2.0); see [CHANGELOG.md](CHANGELOG.md).
 
 ### Build from source
 
@@ -120,7 +121,7 @@ Publishing a version: `scripts\bump-version.ps1`, edit `CHANGELOG.md`, commit an
 
 ### Third-party components and licence
 
-- `vendor/qwentts`: a copy of commit `de2ad83` of [ServeurpersoCom/qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) (MIT, see `vendor/qwentts/LICENSE` and `vendor/qwentts/ggml/LICENSE`), a C++ port of Qwen3-TTS (Alibaba, Qwen team). The copy does not include the example voice samples of the engine (`examples/freeman.*`) and the scripts that use them: no voice is distributed with VoiceClone.
+- `vendor/qwentts`: a copy of commit `de2ad83` of [ServeurpersoCom/qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) (MIT, see `vendor/qwentts/LICENSE` and `vendor/qwentts/ggml/LICENSE`), a C++ port of Qwen3-TTS (Alibaba, Qwen team). The copy does not include the example voice samples of the engine (`examples/freeman.*`) and the scripts that use them: the archive includes a single ready-made voice, "Zen" (made by the author), and no other voice. The Vulkan loader (`vulkan-1.dll`, LunarG/Khronos, MIT and Apache 2.0) and the Zonos 3 server (see `licences\` in the archive) are redistributed with their licences; the Zonos 3-Mini model files are downloaded from Hugging Face under their own licence (see the model page).
 - GGUF models downloaded from [Serveurperso/Qwen3-TTS-GGUF](https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF) on Hugging Face (not included here; their licences apply).
 - Interface: [Tauri](https://tauri.app). MP3: LAME (through `mp3lame-encoder`, LGPL).
 - VoiceClone's own code has no licence file yet: until one is added, the default copyright applies.
@@ -139,6 +140,7 @@ Support the project: [Donate with PayPal](https://www.paypal.com/donate/?hosted_
 - **Synthèse vocale** dans une fenêtre à trois zones : voix et échantillons, texte à dire, liste des générations (forme d'onde, lecture, copie du texte).
 - **Balises et dialogues** : des boutons au-dessus du texte insèrent au curseur `[pause]` (1 s, ou `[pause 2.5s]`) et une balise `[NomDeVoix]` par voix ; le texte qui suit une balise de voix est dit avec cette voix, un long dialogue à plusieurs voix est donc une seule génération. Les longs textes sont générés en morceaux de 30 s au plus puis fusionnés. Le modèle de clonage ne comprend aucune balise d'émotion : pour changer de ton, ajoutez une voix enregistrée sur ce ton (par ex. « Zen enjoué ») et utilisez sa balise.
 - **Une couleur par voix** : la zone de texte repeint chaque partie du texte avec la couleur de la voix qui la dira (lisible dans les quatre thèmes) ; une génération dite par plusieurs voix est étiquetée « multiple ». Un bouton dans l'en-tête des Générations supprime tous les audios générés (avec confirmation).
+- **Second moteur, Zonos 3-Mini (facultatif)** : un serveur local (dossier `zonos`) qui lit chaque morceau plusieurs fois et garde celui que Whisper comprend le mieux (vérification des mots), avec une diction expressive. Les modèles (environ 3,4 Go, plus 5,6 Go pour le clonage de référence) se téléchargent dans Paramètres > Modèles ; le moteur se choisit dans la liste au-dessus du texte. La vérification des mots demande Whisper (Paramètres > Modèles) ; sans lui, une seule passe est faite.
 - **Écrire avec l'IA (locale)** : une icône au-dessus de la zone de texte ouvre une fenêtre où une IA légère (Qwen3 4B Instruct, français et anglais) écrit un récit ou un dialogue à plusieurs voix avec vos balises et des pauses. Vous choisissez le type, la langue, le ton (naturel, chaleureux, enjoué, dramatique, humoristique, calme), les voix et la **durée de lecture en minutes, jusqu'à 2 heures** : les longs textes sont planifiés et écrits par parties (un podcast d'une heure prend quelques minutes). Le moteur (llama.cpp, Vulkan) et le modèle (2,4 Go, Apache 2.0) se téléchargent dans Paramètres > Modèles, vérifiés par SHA-256, et ne tournent qu'à la demande.
 - **Version phonétique** : un interrupteur « Original | Phonétique » au-dessus du texte le réécrit comme un francophone le dit (mots anglais respelés, sigles épelés, nombres en lettres) ; vous pouvez corriger chaque version et passer de l'une à l'autre.
 - **Dictionnaire de prononciation et nombres** (Paramètres > Prononciation) : vos propres remplacements (« RTX » -> « R T X ») et les nombres écrits en toutes lettres (français et anglais).
@@ -167,7 +169,7 @@ VoiceClone s'inspire de [**Voicebox**](https://github.com/jamiepine/voicebox) de
 4. **Studio** : créez une voix, ajoutez un échantillon et sa transcription, saisissez un texte, **Générer**.
 
 *Mode portable* : créez un fichier vide nommé `portable` à côté du programme ; vos données restent alors dans un dossier `data` au lieu de `%APPDATA%\VoiceClone`.
-Prérequis : Windows 10/11 64 bits, un pilote graphique avec Vulkan (sinon le processeur est utilisé, environ 4 fois plus lent).
+Prérequis : Windows 10/11 64 bits avec le runtime Microsoft Edge WebView2 (présent dans Windows 11 et Windows 10 à jour). Un pilote graphique avec Vulkan accélère le calcul (sinon le processeur est utilisé, environ 4 fois plus lent) ; le loader Vulkan et les runtimes Visual C++ sont inclus dans l'archive.
 
 ### Utilisation depuis Claude Code, une IA ou un script
 
@@ -219,7 +221,7 @@ node scripts\check-i18n.mjs                 :: les dictionnaires anglais et fran
 ```
 
 Variante CUDA (non testée) : `build-qwen.cmd cuda` (CUDA Toolkit 12.x requis), puis `set VOICECLONE_QWEN_BUILD=build-cuda` et `cargo build --release`.
-Publier une version : `scripts\bump-version.ps1`, compléter `CHANGELOG.md`, commit et push, puis `scripts\release.ps1` (compile, vérifie que rien ne manque avec `scripts\check-deps.ps1`, publie les deux archives). Les releases sont construites sur cette machine : il n'y a pas d'intégration continue.
+Publier une version : `scripts\bump-version.ps1`, compléter `CHANGELOG.md`, commit et push, puis `scripts\release.ps1` (compile, vérifie que rien ne manque avec `scripts\check-deps.ps1`, publie l'archive). Les releases sont construites sur cette machine : il n'y a pas d'intégration continue.
 
 | Variable d'environnement | Rôle |
 |---|---|
@@ -231,7 +233,7 @@ Publier une version : `scripts\bump-version.ps1`, compléter `CHANGELOG.md`, com
 
 ### Composants tiers et licence
 
-- `vendor/qwentts` : copie du commit `de2ad83` de [ServeurpersoCom/qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) (MIT, voir `vendor/qwentts/LICENSE` et `vendor/qwentts/ggml/LICENSE`), portage C++ de Qwen3-TTS (Alibaba, Qwen team). La copie ne contient pas les échantillons de voix d'exemple du moteur (`examples/freeman.*`) ni les scripts qui les utilisent : aucune voix n'est distribuée avec VoiceClone.
+- `vendor/qwentts` : copie du commit `de2ad83` de [ServeurpersoCom/qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) (MIT, voir `vendor/qwentts/LICENSE` et `vendor/qwentts/ggml/LICENSE`), portage C++ de Qwen3-TTS (Alibaba, Qwen team). La copie ne contient pas les échantillons de voix d'exemple du moteur (`examples/freeman.*`) ni les scripts qui les utilisent : l'archive ne contient qu'une seule voix prête à l'emploi, « Zen » (créée par l'auteur), et aucune autre. Le loader Vulkan (`vulkan-1.dll`, LunarG/Khronos, MIT et Apache 2.0) et le serveur Zonos 3 (voir `licences\` dans l'archive) sont redistribués avec leurs licences ; les fichiers du modèle Zonos 3-Mini se téléchargent depuis Hugging Face sous leur propre licence (voir la page du modèle).
 - Modèles GGUF téléchargés depuis [Serveurperso/Qwen3-TTS-GGUF](https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF) sur Hugging Face (non inclus ici ; leurs licences s'appliquent).
 - Interface : [Tauri](https://tauri.app). MP3 : LAME (via `mp3lame-encoder`, LGPL).
 - Le code propre de VoiceClone n'a pas encore de fichier de licence : tant qu'il n'y en a pas, le droit d'auteur par défaut s'applique.

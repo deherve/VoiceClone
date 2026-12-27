@@ -315,7 +315,8 @@ pub fn numbers_to_words(text: &str, lang: &str) -> String {
         } else {
             int_value.and_then(|n| words(n, fr)).map(|mut w| {
                 if !frac.is_empty() {
-                    let tail = match (frac.starts_with('0'), frac.len() <= 2, frac.parse::<u64>().ok().and_then(|v| words(v, fr))) {
+                    // Francais : « 3,14 » se dit « trois virgule quatorze » ; anglais : « three point one four ».
+                    let tail = match (frac.starts_with('0'), frac.len() <= 2 && fr, frac.parse::<u64>().ok().and_then(|v| words(v, fr))) {
                         (false, true, Some(v)) => v,
                         _ => digits_one_by_one(&frac, fr),
                     };
@@ -331,7 +332,8 @@ pub fn numbers_to_words(text: &str, lang: &str) -> String {
         };
         // Symbole colle (ou a une espace) : %, €, $.
         let mut after = j;
-        if chars.get(after) == Some(&' ') && matches!(chars.get(after + 1), Some('%' | '€' | '$')) {
+        // Espace simple, insecable ou fine insecable (typographie francaise : « 50 % », « 20 € »).
+        if matches!(chars.get(after), Some(' ' | '\u{a0}' | '\u{202f}')) && matches!(chars.get(after + 1), Some('%' | '€' | '$')) {
             after += 1;
         }
         let one = int_value == Some(1) && frac.is_empty();
@@ -390,6 +392,11 @@ mod tests {
             assert_eq!(numbers_to_words(n, "en"), w, "{n}");
         }
         assert_eq!(numbers_to_words("3.5", "en"), "three point five");
+        assert_eq!(numbers_to_words("3.14", "en"), "three point one four");
+        assert_eq!(numbers_to_words("3,14", "fr"), "trois virgule quatorze");
+        // Typographie francaise : espace insecable (ou fine) avant % et €.
+        assert_eq!(numbers_to_words("50\u{a0}%", "fr"), numbers_to_words("50%", "fr"));
+        assert_eq!(numbers_to_words("20\u{202f}€", "fr"), numbers_to_words("20€", "fr"));
     }
 
     #[test]

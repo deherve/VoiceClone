@@ -28,11 +28,15 @@ fn call(app: &App, p: &Value) -> Value {
     let a = &p["arguments"];
     let r = match p["name"].as_str().unwrap_or("") {
         "speak" => match a["text"].as_str() {
-            Some(t) => app.speak(t, a["profile"].as_str(), a["language"].as_str(), a["seed"].as_i64(), a["output_path"].as_str().map(Path::new), a["enhanced"].as_bool().unwrap_or(false)),
+            Some(t) => match &a["seed"] {
+                Value::Null => Ok(None),
+                v => v.as_i64().map(Some).ok_or_else(|| tr!("« seed » doit être un entier", "\"seed\" must be an integer")),
+            }
+            .and_then(|seed| app.speak(t, a["profile"].as_str(), a["language"].as_str(), seed, a["output_path"].as_str().map(Path::new), a["enhanced"].as_bool().unwrap_or(false))),
             None => Err(tr!("paramètre « text » requis", "parameter \"text\" is required")),
         },
         "list_profiles" => app.list_profiles(),
-        "list_generations" => app.list_generations(a["limit"].as_i64().unwrap_or(20)),
+        "list_generations" => app.list_generations(a["limit"].as_i64().unwrap_or(20).clamp(1, 200)),
         n => Err(tr!("outil inconnu : {}", "unknown tool: {}", n)),
     };
     let (text, is_error) = match r {
@@ -78,6 +82,8 @@ fn respond(app: &App, mut rq: Request, port: u16) {
         let mut raw = String::new();
         let parsed = rq.as_reader().take(1 << 20).read_to_string(&mut raw).ok().and_then(|_| serde_json::from_str::<Value>(&raw).ok());
         match parsed {
+            // Les lots JSON-RPC ne sont pas geres : une erreur nette plutot qu'un 202 vide qui laisse le client attendre.
+            Some(v) if v.is_array() => (200, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Batch requests are not supported"}}).to_string()),
             Some(v) => handle(app, &v).map_or((202, String::new()), |r| (200, r.to_string())),
             None => (400, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}).to_string()),
         }
@@ -119,10 +125,73 @@ pub fn serve(server: Server, app: Arc<App>, port: u16) {
 mod tests {
     use super::*;
 
+    /// Requete HTTP brute vers le serveur d'essai : retourne la reponse complete.
+    fn raw(port: u16, request: &str) -> String {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut s, &mut out);
+        out
+    }
+
+    /// La seule barriere du serveur local : une page web ne doit pas pouvoir piloter `speak`.
+    #[test]
+    fn http_guards_reject_browsers_and_foreign_hosts() {
+        let dir = std::env::temp_dir().join(format!("voiceclone-mcphttp-{}", std::process::id()));
+        let app = Arc::new(App::open(dir.clone()).unwrap().with_models_dir(dir.join("models")));
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let worker = {
+            let (server, app) = (server.clone(), app.clone());
+            thread::spawn(move || {
+                for rq in server.incoming_requests() {
+                    respond(&app, rq, port);
+                }
+            })
+        };
+        let post = |extra: &str, path: &str, host: &str, body: &str| {
+            raw(port, &format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+        };
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let ok_host = format!("127.0.0.1:{port}");
+        assert!(post("", "/mcp", &ok_host, ping).starts_with("HTTP/1.1 200"), "requete normale");
+        assert!(post("Origin: http://evil.example\r\n", "/mcp", &ok_host, ping).starts_with("HTTP/1.1 403"), "Origin refuse");
+        assert!(post("", "/mcp", "evil.example", ping).starts_with("HTTP/1.1 403"), "Host etranger refuse");
+        assert!(post("", "/mcp", &format!("127.0.0.1.evil.example:{port}"), ping).starts_with("HTTP/1.1 403"));
+        assert!(post("", "/autre", &ok_host, ping).starts_with("HTTP/1.1 404"));
+        assert!(post("", "/mcp", &ok_host, "{pas du json").starts_with("HTTP/1.1 400"));
+        let get = raw(port, &format!("GET /mcp HTTP/1.1\r\nHost: {ok_host}\r\nConnection: close\r\n\r\n"));
+        assert!(get.starts_with("HTTP/1.1 405"), "{get}");
+        let batch = post("", "/mcp", &ok_host, &format!("[{ping}]"));
+        assert!(batch.contains("-32600"), "lot refuse avec une erreur : {batch}");
+        server.unblock();
+        let _ = worker.join();
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tool_arguments_are_validated() {
+        let dir = std::env::temp_dir().join(format!("voiceclone-mcpargs-{}", std::process::id()));
+        let app = App::open(dir.clone()).unwrap().with_models_dir(dir.join("models"));
+        let call = |args: Value| handle(&app, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "speak", "arguments": args}})).unwrap();
+        let r = call(json!({"text": "Bonjour", "seed": 1.5}));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("seed"));
+        // Chemins reseau et chemins relatifs refuses.
+        for p in [r"\\hote\partage\x.wav", "//hote/partage/x.wav", "relatif.wav"] {
+            let r = call(json!({"text": "Bonjour", "output_path": p}));
+            assert_eq!(r["result"]["isError"], true, "{p}");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn protocol() {
         let dir = std::env::temp_dir().join(format!("voiceclone-test-{}", std::process::id()));
-        let app = App::open(dir.clone()).unwrap();
+        let app = App::open(dir.clone()).unwrap().with_models_dir(dir.join("models"));
         let r = handle(&app, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(r["result"]["serverInfo"]["name"], "voiceclone");

@@ -1,5 +1,9 @@
 // Interface VoiceClone : tout le texte passe par textContent (jamais innerHTML) et par t() (voir i18n.js).
-const { invoke } = window.__TAURI__.core;
+const { invoke: rawInvoke } = window.__TAURI__.core;
+// Prechauffage du modele : une fois, des la premiere frappe ; il redevient necessaire apres tout changement qui decharge le moteur.
+let warm = false;
+const COLD_COMMANDS = new Set(['unload_model', 'set_gpu', 'set_model', 'set_engine_settings']);
+const invoke = (cmd, ...args) => { if (COLD_COMMANDS.has(cmd)) warm = false; return rawInvoke(cmd, ...args); };
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 
@@ -7,6 +11,7 @@ const LANG_CODES = ['french', 'english', 'german', 'spanish', 'italian', 'portug
 const langName = (code) => (LANG_CODES.includes(code) ? t(`lang.${code}`) : code);
 const WARN_AFTER_SEC = 90; // mesure : a 3 min de reference la generation deraille, a 1 min 30 elle tient
 
+const stopIf = (test) => { if (playingKey && test(playingKey)) $('player').pause(); };
 let profiles = [], current = null, samples = [], busy = false, recorder = null, playingKey = null, page = 'studio';
 let appVersion = '', updateInfo = null;
 
@@ -107,6 +112,7 @@ async function loadProfiles() {
     del.setAttribute('aria-label', t('voice.delete_aria', { name: p.name }));
     del.onclick = async () => {
       if (!(await ask(t('voice.delete_confirm', { name: p.name })))) return;
+      stopIf((k) => k.startsWith('sample:'));
       try { await invoke('delete_profile', { id: p.id }); await loadProfiles(); await loadGenerations(); } catch (e) { fail($('status'), e); }
     };
     return el('li', {}, pick, del);
@@ -240,6 +246,7 @@ $('w-generate').onclick = async () => {
   if (dialogue && voices.length < 2) { fail(st, t('wr.need_two')); return; }
   writerBusy = true;
   $('w-result').value = '';
+  refreshWriterDialog(); // Inserer et Remplacer se grisent des que le resultat est vide
   $('w-generate').disabled = true;
   $('w-stop').hidden = false;
   say(st, t('wr.working'));
@@ -254,8 +261,9 @@ $('w-generate').onclick = async () => {
   refreshWriterDialog();
 };
 $('w-stop').onclick = () => invoke('write_cancel');
-$('w-insert').onclick = () => { insertAtCursor($('w-result').value.trim()); $('writer').close(); };
+$('w-insert').onclick = () => { if (writerBusy || !$('w-result').value.trim()) return; insertAtCursor($('w-result').value.trim()); $('writer').close(); };
 $('w-replace').onclick = () => {
+  if (writerBusy || !$('w-result').value.trim()) return; // jamais d'ecrasement du texte par un resultat vide
   const tx = $('text');
   tx.value = $('w-result').value.trim();
   Object.assign(versions, { original: tx.value, phonetic: '', source: null });
@@ -263,6 +271,8 @@ $('w-replace').onclick = () => {
   tx.dispatchEvent(new Event('input'));
   $('writer').close();
 };
+// Entree dans un champ ne doit pas valider le formulaire (premier bouton = Fermer) : elle fermerait la boite et annulerait la generation.
+$('writer').addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') ev.preventDefault(); });
 $('writer').addEventListener('close', () => { if (writerBusy) invoke('write_cancel'); });
 
 let writerSizeMb = 0;
@@ -415,6 +425,7 @@ async function loadSamples() {
     del.setAttribute('aria-label', t('sample.delete_aria', { n }));
     del.onclick = async () => {
       if (!(await ask(t('sample.delete_confirm', { n })))) return;
+      stopIf((k) => k === `sample:${s.id}`);
       try { await invoke('delete_sample', { id: s.id }); await loadProfiles(); } catch (e) { fail(st, e); }
     };
     return el('li', { className: 'sample' },
@@ -455,8 +466,12 @@ $('rec').onclick = async () => {
   if (recorder) { recorder.stop(); return; }
   const p = profile();
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch (e) { fail(st, t('sample.mic_error', { msg: e.message })); return; }
+  if (btn.disabled) return;
+  btn.disabled = true; // deux clics pendant la demande d'autorisation ouvriraient deux enregistrements
+  // Sans traitement du navigateur : annulation d'echo, suppression de bruit et gain automatique alterent le timbre a cloner.
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } }); }
+  catch (e) { btn.disabled = false; fail(st, t('sample.mic_error', { msg: e.message })); return; }
+  btn.disabled = false;
   const chunks = [], t0 = Date.now();
   const script = readingText(p.language);
   const tick = () => { $('rec-label').textContent = t('samples.stop_rec', { time: fmt((Date.now() - t0) / 1000) }); };
@@ -471,7 +486,9 @@ $('rec').onclick = async () => {
     $('rec-label').textContent = t('samples.rec');
     btn.classList.remove('recording');
     $('read-me').hidden = true;
-    try { await addSample(await new Blob(chunks).arrayBuffer(), p.id, script); } catch (e) { fail(st, e); }
+    // Le texte guide n'est la transcription que si l'enregistrement dure assez pour l'avoir lu en entier (~15 caracteres/s).
+    const readAll = script && (Date.now() - t0) / 1000 >= (script.length / 15) * 0.6;
+    try { await addSample(await new Blob(chunks).arrayBuffer(), p.id, readAll ? script : ''); } catch (e) { fail(st, e); }
   };
   recorder.start();
   btn.classList.add('recording');
@@ -486,6 +503,7 @@ $('file').onchange = async (ev) => {
   const file = ev.target.files[0];
   ev.target.value = '';
   if (!file) return;
+  if (file.size > 100e6) { fail($('sample-status'), t('sample.too_big')); return; } // un film ou un podcast saturerait la memoire
   try { await addSample(await file.arrayBuffer(), current, ''); }
   catch (e) { fail($('sample-status'), t('sample.file_error', { msg: e?.message ?? e })); }
 };
@@ -536,7 +554,7 @@ new ResizeObserver(() => renderHighlight()).observe($('text'));
 $('text').addEventListener('scroll', () => { $('hl-in').style.transform = `translateY(${-$('text').scrollTop}px)`; });
 $('text').addEventListener('input', renderHighlight);
 // Premiere frappe : le modele se charge pendant qu'on ecrit (la generation ne l'attend plus).
-$('text').addEventListener('input', () => invoke('preload').catch(() => {}), { once: true });
+$('text').addEventListener('input', () => { if (!warm) { warm = true; invoke('preload').catch(() => {}); } });
 
 function insertTag(tag) {
   const tx = $('text'), a = tx.selectionStart ?? tx.value.length, b = tx.selectionEnd ?? a;
@@ -599,17 +617,24 @@ async function generate() {
   if (busy || !p || !p.samples || !text) return;
   busy = true;
   updateGo();
-  say(st, t('compose.generating'));
+  const t0 = Date.now();
+  const tick = () => say(st, `${t('compose.generating')} ${Math.round((Date.now() - t0) / 1000)} s`);
+  tick();
+  const timer = setInterval(tick, 1000);
+  $('cancel-go').hidden = false;
   try {
     const r = await invoke('speak', { text, profile: p.name });
     if (r.duration_sec > 5 && r.elapsed_sec > 0) lsSet(GEN_RATIO_KEY, String(Math.round((r.elapsed_sec / r.duration_sec) * 1000) / 1000)); // calibre l'estimation sur cette machine
     say(st, [t('compose.done', { dur: fmt(r.duration_sec), s: r.elapsed_sec }), ...(r.warnings ?? [])].join(' '));
     if (r.warnings?.length) st.classList.add('error');
   } catch (e) { fail(st, e); }
+  clearInterval(timer);
+  $('cancel-go').hidden = true;
   busy = false;
   updateGo();
 }
 $('go').onclick = generate;
+$('cancel-go').onclick = () => invoke('cancel_speak');
 $('text').oninput = updateGo;
 $('text').onkeydown = (ev) => { if (ev.ctrlKey && ev.key === 'Enter') generate(); };
 // ---------------------------------------------------------------- version du texte : original ou phonetique
@@ -752,6 +777,7 @@ async function loadGenerations() {
     del.setAttribute('aria-label', t('gen.delete'));
     del.onclick = async () => {
       if (!(await ask(t('gen.delete_confirm')))) return;
+      stopIf((k) => k.startsWith(`generation:${g.id}`));
       try { await invoke('delete_generation', { id: g.id }); waves.clear(); await loadGenerations(); } catch (e) { fail(st, e); }
     };
     const dl = (format) => {
@@ -1099,12 +1125,20 @@ async function loadComponents() {
 // ---------------------------------------------------------------- parametres : modeles
 const progress = {}; // fichier -> { done, total } pendant un telechargement
 
+// Premier lancement : sans modele de voix telecharge, la generation echouerait ; on guide vers Parametres > Modeles.
+function checkSetup(m, z) {
+  const ready = z.engine === 'zonos' || (m.models.some((x) => x.downloaded && !x.codec && x.engine !== 'zonos') && m.models.some((x) => x.downloaded && x.codec));
+  $('setup').hidden = ready;
+}
+$('setup-go').onclick = () => { show('settings'); selectTab('models'); };
+
 async function loadModels() {
   const st = $('models-status');
   const m = await invoke('models');
   const z = await invoke('engine_settings');
   $('models-hint').textContent = t('models.hint', { source: m.source.replace('https://', '').replace('/resolve/main/', '') });
   $('models-dir').textContent = t('mem.folder', { dir: m.dir });
+  checkSetup(m, z);
   $('memory-state').textContent = m.loaded ? t('mem.loaded') : t('mem.none');
   $('unload').disabled = !m.loaded;
   const zrows = (() => {
@@ -1320,6 +1354,7 @@ async function renderAll() {
     mcpInfo = await invoke('mcp_info');
     await listen('changed', () => loadGenerations().catch((e) => fail($('status'), e)));
     await renderAll();
+    Promise.all([invoke('models'), invoke('engine_settings')]).then(([m, z]) => checkSetup(m, z)).catch(() => {});
 
     // Detection automatique d'une nouvelle version : une fois par jour au plus, sauf si l'utilisateur l'a desactivee.
     const last = Number(lsGet('voiceclone-update-last') ?? 0);
